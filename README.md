@@ -56,6 +56,10 @@ ignore_minimal = no
 # Only switch within the current virtual desktops: yes/no/auto
 only_current_desktop = auto
 
+# Group normal Chrome/Edge windows from different profiles together.
+# PWA windows are unaffected.
+merge_browser_profiles = no
+
 [switch-apps]
 
 # Whether to enable switching apps

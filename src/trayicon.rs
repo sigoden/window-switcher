@@ -10,7 +10,7 @@ use windows::Win32::{
             NOTIFYICONDATAW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, GetCursorPos,
+            AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, GetCursorPos,
             LookupIconIdFromDirectoryEx, SetForegroundWindow, TrackPopupMenu, HMENU,
             LR_DEFAULTCOLOR, MF_CHECKED, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         },
@@ -54,7 +54,7 @@ impl TrayIcon {
             let hmenu = self
                 .create_menu(startup)
                 .map_err(|e| anyhow!("Fail to create menu, {}", e))?;
-            TrackPopupMenu(
+            let ret = TrackPopupMenu(
                 hmenu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                 cursor.x,
@@ -63,8 +63,9 @@ impl TrayIcon {
                 hwnd,
                 None,
             )
-            .ok()
-            .map_err(|e| anyhow!("Fail to show popup menu, {}", e))?
+            .ok();
+            let _ = DestroyMenu(hmenu);
+            ret.map_err(|e| anyhow!("Fail to show popup menu, {}", e))?
         };
         Ok(())
     }

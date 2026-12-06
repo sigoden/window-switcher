@@ -10,7 +10,7 @@ use std::{
 };
 use windows::core::{Result as WindowsResult, PWSTR};
 use windows::Win32::{
-    Foundation::ERROR_INSUFFICIENT_BUFFER,
+    Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, HLOCAL},
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, LookupAccountSidW, TokenUser,
         SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
@@ -28,7 +28,9 @@ pub fn create_scheduled_task(name: &str, exe_path: &str) -> Result<()> {
     let output = Command::new("schtasks")
         .creation_flags(CREATE_NO_WINDOW.0) // CREATE_NO_WINDOW flag
         .args(["/create", "/tn", name, "/xml", &task_xml_path, "/f"])
-        .output()?;
+        .output();
+    let _ = fs::remove_file(&task_xml_path);
+    let output = output?;
     if !output.status.success() {
         bail!(
             "Fail to create scheduled task, {}",
@@ -199,6 +201,7 @@ fn get_author_and_userid() -> WindowsResult<(String, String)> {
     let sid_str = OsString::from_wide(unsafe { sid_string.as_wide() })
         .to_string_lossy()
         .into_owned();
+    let _ = unsafe { LocalFree(Some(HLOCAL(sid_string.0 as _))) };
 
     Ok((format!("{domainname}\\{username}"), sid_str))
 }

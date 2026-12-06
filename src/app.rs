@@ -303,6 +303,7 @@ impl App {
             self.config.switch_windows_ignore_minimal,
             self.config.switch_windows_only_current_desktop(),
             self.is_admin,
+            self.config.switch_windows_merge_browser_profiles,
         )?;
         debug!(
             "switch windows: hwnd:{hwnd:?} reverse:{reverse} state:{:?}",
@@ -405,6 +406,8 @@ impl App {
             self.config.switch_apps_ignore_minimal,
             self.config.switch_apps_only_current_desktop(),
             self.is_admin,
+            // Keep browser profiles as separate apps for app switching.
+            false,
         )?;
         let mut apps = vec![];
         for (module_path, hwnds) in windows.iter() {

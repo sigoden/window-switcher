@@ -430,10 +430,15 @@ pub fn set_window_user_data(hwnd: HWND, ptr: isize) -> isize {
 ///
 /// Duo to the limitation of `OpenProcess`, this function will not list `Task Manager`
 /// and others which are running as administrator if `Switcher` is not `running as administrator`.
+///
+/// When `merge_browser_profiles` is true, normal Chrome/Edge windows ignore the
+/// profile so they are grouped by executable. PWA windows are unaffected and
+/// keep their app id (and profile, if present) in the key.
 pub fn list_windows(
     ignore_minimal: bool,
     only_current_desktop: bool,
     is_admin: bool,
+    merge_browser_profiles: bool,
 ) -> Result<IndexMap<String, Vec<(HWND, String)>>> {
     let mut result: IndexMap<String, Vec<(HWND, String)>> = IndexMap::new();
     let mut hwnds: Vec<HWND> = Default::default();
@@ -474,17 +479,23 @@ pub fn list_windows(
             }
             let key = if is_chrome_browser(&module_path) {
                 match get_chrome_aumid_info(hwnd) {
-                    (Some(profile), Some(app_id)) => {
-                        format!("{}::{}::{}", module_path, profile, app_id)
+                    (profile, Some(app_id)) => format!(
+                        "{}::{}::{}",
+                        module_path,
+                        profile.unwrap_or_else(|| "Default".to_string()),
+                        app_id
+                    ),
+                    (Some(profile), None) if !merge_browser_profiles => {
+                        format!("{}::{}", module_path, profile)
                     }
-                    (Some(profile), None) => format!("{}::{}", module_path, profile),
-                    (None, Some(app_id)) => format!("{}::Default::{}", module_path, app_id),
-                    (None, None) => module_path.clone(),
+                    (_, None) => module_path.clone(),
                 }
             } else if is_edge_browser(&module_path) {
                 match get_edge_aumid_info(hwnd) {
                     (None, Some(pkg)) => format!("{}::appx::{}", module_path, pkg),
-                    (Some(profile), None) => format!("{}::{}", module_path, profile),
+                    (Some(profile), None) if !merge_browser_profiles => {
+                        format!("{}::{}", module_path, profile)
+                    }
                     _ => module_path.clone(),
                 }
             } else {

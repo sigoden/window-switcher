@@ -10,8 +10,8 @@ use windows::Win32::{
             NOTIFYICONDATAW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, GetCursorPos,
-            LookupIconIdFromDirectoryEx, SetForegroundWindow, TrackPopupMenu, HMENU,
+            AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
+            GetCursorPos, LookupIconIdFromDirectoryEx, SetForegroundWindow, TrackPopupMenu, HMENU,
             LR_DEFAULTCOLOR, MF_CHECKED, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         },
     },
@@ -97,9 +97,16 @@ impl TrayIcon {
         let startup_flags = if startup { MF_CHECKED } else { MF_UNCHECKED };
         unsafe {
             let hmenu = CreatePopupMenu().map_err(|err| anyhow!("Failed to create menu, {err}"))?;
-            AppendMenuW(hmenu, MF_STRING, IDM_CONFIGURE as usize, TEXT_CONFIGURE)?;
-            AppendMenuW(hmenu, startup_flags, IDM_STARTUP as usize, TEXT_STARTUP)?;
-            AppendMenuW(hmenu, MF_STRING, IDM_EXIT as usize, TEXT_EXIT)?;
+            let ret = (|| -> Result<()> {
+                AppendMenuW(hmenu, MF_STRING, IDM_CONFIGURE as usize, TEXT_CONFIGURE)?;
+                AppendMenuW(hmenu, startup_flags, IDM_STARTUP as usize, TEXT_STARTUP)?;
+                AppendMenuW(hmenu, MF_STRING, IDM_EXIT as usize, TEXT_EXIT)?;
+                Ok(())
+            })();
+            if let Err(err) = ret {
+                let _ = DestroyMenu(hmenu);
+                return Err(err);
+            }
             Ok(hmenu)
         }
     }
@@ -110,6 +117,7 @@ impl Drop for TrayIcon {
         debug!("trayicon destroyed");
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
+            let _ = DestroyIcon(self.data.hIcon);
         }
     }
 }

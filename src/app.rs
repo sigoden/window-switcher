@@ -1,12 +1,13 @@
 use crate::config::{edit_config_file, Config};
 use crate::foreground::ForegroundWatcher;
 use crate::keyboard::KeyboardListener;
-use crate::painter::GdiAAPainter;
+use crate::painter::{GdiAAPainter, MAX_ICONS_PER_ROW};
 use crate::startup::Startup;
 use crate::trayicon::TrayIcon;
 use crate::utils::{
-    check_error, get_app_icon, get_foreground_window, get_window_user_data, is_iconic_window,
-    is_running_as_admin, list_windows, set_foreground_window, set_window_user_data,
+    check_error, extract_explorer_label, get_app_icon, get_foreground_window, get_window_user_data,
+    is_file_explorer, is_running_as_admin, is_tabbed_app, list_app_windows, list_windows,
+    set_foreground_window, set_window_user_data, TabCounter,
 };
 
 use anyhow::{anyhow, Result};
@@ -32,6 +33,11 @@ pub const WM_USER_REGISTER_TRAYICON: u32 = 6001;
 pub const WM_USER_SWITCH_APPS: u32 = 6010;
 pub const WM_USER_SWITCH_APPS_DONE: u32 = 6011;
 pub const WM_USER_SWITCH_APPS_CANCEL: u32 = 6012;
+pub const WM_USER_TAB_COUNTS_UPDATED: u32 = 6013;
+pub const SWITCH_APPS_NEXT: isize = 0;
+pub const SWITCH_APPS_PREV: isize = 1;
+pub const SWITCH_APPS_UP: isize = 2;
+pub const SWITCH_APPS_DOWN: isize = 3;
 pub const WM_USER_SWITCH_WINDOWS: u32 = 6020;
 pub const WM_USER_SWITCH_WINDOWS_DONE: u32 = 6021;
 pub const IDM_EXIT: u32 = 1;
@@ -54,8 +60,10 @@ pub struct App {
     config: Config,
     switch_windows_state: SwitchWindowsState,
     switch_apps_state: Option<SwitchAppsState>,
+    switch_apps_tabbed_modules: Vec<Option<String>>,
     cached_icons: HashMap<String, HICON>,
     painter: GdiAAPainter,
+    tab_counter: TabCounter,
 }
 
 impl App {
@@ -87,11 +95,14 @@ impl App {
                 modifier_released: true,
             },
             switch_apps_state: None,
+            switch_apps_tabbed_modules: Vec::new(),
             cached_icons: Default::default(),
             painter,
+            tab_counter: TabCounter::new(hwnd, WM_USER_TAB_COUNTS_UPDATED),
         };
 
         app.set_trayicon();
+        app.warm_tab_counts();
 
         let app_ptr = Box::into_raw(Box::new(app)) as _;
         check_error(|| set_window_user_data(hwnd, app_ptr))
@@ -221,8 +232,8 @@ impl App {
             WM_USER_SWITCH_APPS => {
                 debug!("message WM_USER_SWITCH_APPS");
                 let app = get_app(hwnd)?;
-                let reverse = lparam.0 == 1;
-                app.switch_apps(reverse)?;
+                let direction = lparam.0;
+                app.switch_apps(direction)?;
                 if let Some(state) = &app.switch_apps_state {
                     app.painter.paint(state);
                 }
@@ -237,6 +248,16 @@ impl App {
                 let app = get_app(hwnd)?;
                 app.cancel_switch_app();
             }
+            WM_USER_TAB_COUNTS_UPDATED => {
+                debug!("message WM_USER_TAB_COUNTS_UPDATED");
+                let app = get_app(hwnd)?;
+                if app.refresh_tab_badges() {
+                    if let Some(state) = &app.switch_apps_state {
+                        app.painter.paint(state);
+                    }
+                }
+                return Ok(LRESULT(0));
+            }
             WM_USER_SWITCH_WINDOWS => {
                 debug!("message WM_USER_SWITCH_WINDOWS");
                 let app = get_app(hwnd)?;
@@ -244,7 +265,7 @@ impl App {
                 let hwnd = app
                     .switch_apps_state
                     .as_ref()
-                    .and_then(|state| state.apps.get(state.index).map(|(_, id)| *id))
+                    .and_then(|state| state.apps.get(state.index).map(|(_, id, _)| *id))
                     .unwrap_or_else(get_foreground_window);
                 app.switch_windows(hwnd, reverse)?;
                 app.cancel_switch_app();
@@ -382,39 +403,80 @@ impl App {
         }
     }
 
-    fn switch_apps(&mut self, reverse: bool) -> Result<()> {
+    fn switch_apps(&mut self, direction: isize) -> Result<()> {
         debug!(
-            "switch apps: reverse:{reverse}, state:{:?}",
+            "switch apps: direction:{direction}, state:{:?}",
             self.switch_apps_state
         );
         if let Some(state) = self.switch_apps_state.as_mut() {
-            if reverse {
-                if state.index == 0 {
-                    state.index = state.apps.len() - 1;
-                } else {
-                    state.index -= 1;
-                }
-            } else if state.index == state.apps.len() - 1 {
-                state.index = 0;
-            } else {
-                state.index += 1;
-            };
+            let len = state.apps.len();
+            if len > 1 {
+                let cols = MAX_ICONS_PER_ROW as usize;
+                let row = state.index / cols;
+                let col = state.index % cols;
+                let last_row = (len - 1) / cols;
+                state.index = match direction {
+                    SWITCH_APPS_PREV => {
+                        if state.index == 0 {
+                            len - 1
+                        } else {
+                            state.index - 1
+                        }
+                    }
+                    SWITCH_APPS_UP => {
+                        if last_row == 0 {
+                            state.index
+                        } else if row > 0 {
+                            state.index - cols
+                        } else {
+                            (last_row * cols + col).min(len - 1)
+                        }
+                    }
+                    SWITCH_APPS_DOWN => {
+                        if last_row == 0 {
+                            state.index
+                        } else if row < last_row {
+                            (state.index + cols).min(len - 1)
+                        } else {
+                            col
+                        }
+                    }
+                    _ => {
+                        if state.index == len - 1 {
+                            0
+                        } else {
+                            state.index + 1
+                        }
+                    }
+                };
+            }
             debug!("switch apps: new index:{}", state.index);
             return Ok(());
         }
-        let windows = list_windows(
+        let reverse = direction == SWITCH_APPS_PREV;
+        let windows = list_app_windows(
             self.config.switch_apps_ignore_minimal,
             self.config.switch_apps_only_current_desktop(),
             self.is_admin,
-            // Keep browser profiles as separate apps for app switching.
+            // Keep browser profiles as separate app groups for app switching.
             false,
         )?;
+        let mut seen_tab_counts: HashMap<(String, usize), usize> = HashMap::new();
         let mut apps = vec![];
-        for (module_path, hwnds) in windows.iter() {
-            let module_hwnd = if is_iconic_window(hwnds[0].0) {
-                hwnds[hwnds.len() - 1].0
+        let mut tabbed_modules = vec![];
+        let mut tabbed_hwnds = vec![];
+        for (module_path, module_hwnd, title) in windows.iter() {
+            let (badge, tabbed_module) = if is_file_explorer(module_path) {
+                (extract_explorer_label(title).map(AppBadge::Text), None)
+            } else if is_tabbed_app(module_path) {
+                tabbed_hwnds.push(*module_hwnd);
+                let badge = self
+                    .tab_counter
+                    .get_cached(*module_hwnd)
+                    .map(|count| format_tab_badge(&mut seen_tab_counts, module_path, count));
+                (badge, Some(module_path.clone()))
             } else {
-                hwnds[0].0
+                (None, None)
             };
             let module_hicon = self
                 .cached_icons
@@ -423,10 +485,11 @@ impl App {
                     get_app_icon(
                         &self.config.switch_apps_override_icons,
                         module_path,
-                        module_hwnd,
+                        *module_hwnd,
                     )
                 });
-            apps.push((*module_hicon, module_hwnd));
+            apps.push((*module_hicon, *module_hwnd, badge));
+            tabbed_modules.push(tabbed_module);
         }
         let num_apps = apps.len() as i32;
         if num_apps == 0 {
@@ -443,8 +506,54 @@ impl App {
 
         let state = SwitchAppsState { apps, index };
         self.switch_apps_state = Some(state);
+        self.switch_apps_tabbed_modules = tabbed_modules;
+        self.tab_counter.request_refresh(tabbed_hwnds);
         debug!("switch apps, new state:{:?}", self.switch_apps_state);
         Ok(())
+    }
+
+    fn warm_tab_counts(&self) {
+        if !self.config.switch_apps_enable {
+            return;
+        }
+        if let Ok(windows) = list_app_windows(
+            self.config.switch_apps_ignore_minimal,
+            self.config.switch_apps_only_current_desktop(),
+            self.is_admin,
+            false,
+        ) {
+            let tabbed_hwnds: Vec<HWND> = windows
+                .into_iter()
+                .filter(|(module_path, _, _)| is_tabbed_app(module_path))
+                .map(|(_, hwnd, _)| hwnd)
+                .collect();
+            self.tab_counter.request_refresh(tabbed_hwnds);
+        }
+    }
+
+    fn refresh_tab_badges(&mut self) -> bool {
+        let Some(state) = self.switch_apps_state.as_mut() else {
+            return false;
+        };
+        let mut seen_tab_counts: HashMap<(String, usize), usize> = HashMap::new();
+        let mut changed = false;
+        for ((_, hwnd, badge), tabbed_module) in state
+            .apps
+            .iter_mut()
+            .zip(self.switch_apps_tabbed_modules.iter())
+        {
+            if let Some(module_path) = tabbed_module {
+                let new_badge = self
+                    .tab_counter
+                    .get_cached(*hwnd)
+                    .map(|count| format_tab_badge(&mut seen_tab_counts, module_path, count));
+                if *badge != new_badge {
+                    *badge = new_badge;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn click(&mut self) {
@@ -457,8 +566,9 @@ impl App {
     }
 
     fn do_switch_app(&mut self) {
+        self.switch_apps_tabbed_modules.clear();
         if let Some(state) = self.switch_apps_state.take() {
-            if let Some((_, id)) = state.apps.get(state.index) {
+            if let Some((_, id, _)) = state.apps.get(state.index) {
                 set_foreground_window(*id);
             }
             self.painter.unpaint(state);
@@ -466,6 +576,7 @@ impl App {
     }
 
     fn cancel_switch_app(&mut self) {
+        self.switch_apps_tabbed_modules.clear();
         if let Some(state) = self.switch_apps_state.take() {
             self.painter.unpaint(state);
         }
@@ -497,8 +608,31 @@ struct SwitchWindowsState {
     modifier_released: bool,
 }
 
+fn format_tab_badge(
+    seen_tab_counts: &mut HashMap<(String, usize), usize>,
+    module_path: &str,
+    count: usize,
+) -> AppBadge {
+    let dup = seen_tab_counts
+        .entry((module_path.to_string(), count))
+        .or_insert(0);
+    *dup += 1;
+    let label = match *dup {
+        1 => count.to_string(),
+        2 => format!("{count}'s"),
+        n => format!("{count}{}s", "'".repeat(n - 1)),
+    };
+    AppBadge::Number(label)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppBadge {
+    Number(String),
+    Text(String),
+}
+
 #[derive(Debug)]
 pub struct SwitchAppsState {
-    pub apps: Vec<(HICON, HWND)>,
+    pub apps: Vec<(HICON, HWND, Option<AppBadge>)>,
     pub index: usize,
 }

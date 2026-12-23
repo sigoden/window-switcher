@@ -25,10 +25,11 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE},
         Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
         WindowsAndMessaging::{
-            EnumWindows, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-            GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA, GW_OWNER,
-            SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_ICONIC, WS_VISIBLE,
+            EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+            GetWindowLongPtrW, GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId,
+            IsIconic, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA,
+            GW_OWNER, SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_ICONIC,
+            WS_VISIBLE,
         },
     },
 };
@@ -448,21 +449,22 @@ pub fn list_windows(
     let mut owner_hwnds = vec![];
     for hwnd in hwnds.iter().cloned() {
         let (is_visible, is_iconic, is_tool, is_topmost) = get_window_state(hwnd);
+        let is_taskmgr = is_task_manager_window(hwnd);
         let ok = is_visible
             && (if ignore_minimal { !is_iconic } else { true })
             && !is_tool
-            && !is_topmost
+            && (!is_topmost || is_taskmgr)
             && !is_cloaked_window(hwnd, only_current_desktop)
             && !is_small_window(hwnd);
         if ok {
             let title = get_window_title(hwnd);
             if !title.is_empty() && title != "Windows Input Experience" {
-                valid_hwnds.push((hwnd, title));
+                valid_hwnds.push((hwnd, title, is_taskmgr));
             }
         }
         owner_hwnds.push(get_owner_window(hwnd))
     }
-    for (hwnd, title) in valid_hwnds.into_iter() {
+    for (hwnd, title, is_taskmgr) in valid_hwnds.into_iter() {
         let mut pid = get_window_pid(hwnd);
         let mut module_path = get_module_path(pid).unwrap_or_default();
         if !is_valid_module_path(&module_path) {
@@ -472,7 +474,7 @@ pub fn list_windows(
             }
         }
         if is_valid_module_path(&module_path) {
-            if !is_admin {
+            if !is_admin && !is_taskmgr {
                 if let Some(true) = is_process_elevated(pid) {
                     continue;
                 }
@@ -506,6 +508,91 @@ pub fn list_windows(
     }
     debug!("list windows {result:?}");
     Ok(result)
+}
+
+/// Lists all available windows in MRU (Z-order) with their app/profile key.
+pub fn list_app_windows(
+    ignore_minimal: bool,
+    only_current_desktop: bool,
+    is_admin: bool,
+    merge_browser_profiles: bool,
+) -> Result<Vec<(String, HWND, String)>> {
+    let mut result: Vec<(String, HWND, String)> = Vec::new();
+    let mut hwnds: Vec<HWND> = Default::default();
+    unsafe { EnumWindows(Some(enum_window), LPARAM(&mut hwnds as *mut _ as isize)) }
+        .map_err(|e| anyhow!("Fail to get windows {}", e))?;
+    let mut valid_hwnds = vec![];
+    let mut owner_hwnds = vec![];
+    for hwnd in hwnds.iter().cloned() {
+        let (is_visible, is_iconic, is_tool, is_topmost) = get_window_state(hwnd);
+        let is_taskmgr = is_task_manager_window(hwnd);
+        let ok = is_visible
+            && (if ignore_minimal { !is_iconic } else { true })
+            && !is_tool
+            && (!is_topmost || is_taskmgr)
+            && !is_cloaked_window(hwnd, only_current_desktop)
+            && !is_small_window(hwnd);
+        if ok {
+            let title = get_window_title(hwnd);
+            if !title.is_empty() && title != "Windows Input Experience" {
+                valid_hwnds.push((hwnd, title, is_taskmgr));
+            }
+        }
+        owner_hwnds.push(get_owner_window(hwnd))
+    }
+    for (hwnd, title, is_taskmgr) in valid_hwnds.into_iter() {
+        let mut pid = get_window_pid(hwnd);
+        let mut module_path = get_module_path(pid).unwrap_or_default();
+        if !is_valid_module_path(&module_path) {
+            if let Some((i, _)) = owner_hwnds.iter().enumerate().find(|(_, v)| **v == hwnd) {
+                pid = get_window_pid(hwnds[i]);
+                module_path = get_module_path(pid).unwrap_or_default();
+            }
+        }
+        if is_valid_module_path(&module_path) {
+            if !is_admin && !is_taskmgr {
+                if let Some(true) = is_process_elevated(pid) {
+                    continue;
+                }
+            }
+            let key = if is_chrome_browser(&module_path) {
+                match get_chrome_aumid_info(hwnd) {
+                    (profile, Some(app_id)) => format!(
+                        "{}::{}::{}",
+                        module_path,
+                        profile.unwrap_or_else(|| "Default".to_string()),
+                        app_id
+                    ),
+                    (Some(profile), None) if !merge_browser_profiles => {
+                        format!("{}::{}", module_path, profile)
+                    }
+                    (_, None) => module_path.clone(),
+                }
+            } else if is_edge_browser(&module_path) {
+                match get_edge_aumid_info(hwnd) {
+                    (None, Some(pkg)) => format!("{}::appx::{}", module_path, pkg),
+                    (Some(profile), None) if !merge_browser_profiles => {
+                        format!("{}::{}", module_path, profile)
+                    }
+                    _ => module_path.clone(),
+                }
+            } else {
+                module_path.clone()
+            };
+            result.push((key, hwnd, title));
+        }
+    }
+    debug!("list app windows {result:?}");
+    Ok(result)
+}
+
+fn is_task_manager_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len == 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&buf[..len as usize]) == "TaskManagerWindow"
 }
 
 fn is_valid_module_path(module_path: &str) -> bool {

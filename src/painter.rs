@@ -1,52 +1,75 @@
-use crate::app::SwitchAppsState;
-use crate::utils::{check_error, get_moinitor_rect, is_light_theme, is_win11};
+use crate::app::{AppBadge, SwitchAppsState};
+use crate::utils::{check_error, get_moinitor_rect};
 
 use anyhow::{Context, Result};
+use windows::core::{w, PCWSTR};
 use windows::Win32::{
-    Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
+    Foundation::{COLORREF, HWND, POINT, SIZE},
     Graphics::{
         Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, CreateRoundRectRgn, CreateSolidBrush,
-            DeleteDC, DeleteObject, FillRect, FillRgn, GetDC, ReleaseDC, SelectObject,
-            SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HALFTONE,
-            HBITMAP, HDC, HPALETTE, SRCCOPY,
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, MonitorFromPoint,
+            ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
+            BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST,
         },
         GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP,
-            GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipDeleteBrush, GdipDeleteGraphics,
-            GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRect, GdipFillPath,
-            GdipFillRectangle, GdipGetPenBrushFill, GdipSetInterpolationMode, GdipSetSmoothingMode,
-            GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpGraphics,
-            GpImage, GpPath, GpPen, InterpolationModeHighQualityBicubic, SmoothingModeAntiAlias,
-            Unit,
+            FillModeAlternate, FontStyleBold, GdipAddPathArc, GdipCloneStringFormat,
+            GdipClosePathFigure, GdipCreateBitmapFromHICON, GdipCreateBitmapFromScan0,
+            GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePath,
+            GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont,
+            GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+            GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRect, GdipDrawPath,
+            GdipDrawString, GdipFillPath, GdipGetImageGraphicsContext, GdipGetStringFormatFlags,
+            GdipMeasureString, GdipSetInterpolationMode, GdipSetPixelOffsetMode,
+            GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatFlags,
+            GdipSetStringFormatLineAlign, GdipSetTextContrast, GdipSetTextRenderingHint,
+            GdipStringFormatGetGenericTypographic, GdiplusShutdown, GdiplusStartup,
+            GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage,
+            GpPath, GpPen, GpSolidFill, GpStringFormat, InterpolationModeHighQualityBicubic,
+            PixelOffsetModeHighQuality, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
+            StringFormatFlagsNoWrap, TextRenderingHintAntiAliasGridFit, UnitPixel,
         },
     },
     UI::{
-        HiDpi::GetDpiForWindow,
+        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            DrawIconEx, GetCursorPos, ShowWindow, UpdateLayeredWindow, DI_NORMAL, SW_HIDE, SW_SHOW,
-            ULW_ALPHA,
+            GetCursorPos, ShowWindow, UpdateLayeredWindow, SW_HIDE, SW_SHOW, ULW_ALPHA,
         },
     },
 };
 
-pub const BG_DARK_COLOR: u32 = 0x4c4c4c;
-pub const FG_DARK_COLOR: u32 = 0x3b3b3b;
-pub const BG_LIGHT_COLOR: u32 = 0xe0e0e0;
-pub const FG_LIGHT_COLOR: u32 = 0xf2f2f2;
-pub const ALPHA_MASK: u32 = 0xff000000;
+pub const MAX_ICONS_PER_ROW: i32 = 6;
 pub const ICON_SIZE_BASE: i32 = 64;
-pub const WINDOW_BORDER_SIZE_BASE: i32 = 10;
-pub const ICON_BORDER_SIZE_BASE: i32 = 4;
-pub const SCALE_FACTOR: i32 = 6;
+pub const WINDOW_BORDER_SIZE_BASE: i32 = 8;
+pub const ICON_BORDER_SIZE_BASE: i32 = 12;
+pub const ITEM_GAP_BASE: i32 = 12;
 
-// GDI Antialiasing Painter
+/// GDI+ `PixelFormat32bppPARGB` (`11 | (32 << 8) | PixelFormatGDI | PixelFormatAlpha | PixelFormatPAlpha`).
+const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+
+/// iOS dark-mode translucent pill color coding (ARGB).
+/// Returns `(fill_argb, border_argb, border_width)`.
+const fn pill_style(selected: bool) -> (u32, u32, f32) {
+    if selected {
+        // Elevated dark translucent pill with a crisp bright rim
+        (0xEB38383C, 0xC8FFFFFF, 2.0)
+    } else {
+        // Very dark iOS-style translucent pill with a subtle glass edge
+        (0xC81C1C1E, 0x38FFFFFF, 1.0)
+    }
+}
+
+/// iOS-style notification badge color coding (ARGB).
+/// Returns `(fill_argb, ring_argb, text_argb)`.
+const fn badge_style() -> (u32, u32, u32) {
+    (0xF2FF3B30, 0xCC1C1C1E, 0xFFFFFFFF)
+}
+
+// GDI+ Antialiasing Painter
 pub struct GdiAAPainter {
     token: usize,
     hwnd: HWND,
     hdc_screen: HDC,
-    rounded_corner: bool,
     show: bool,
 }
 
@@ -61,13 +84,11 @@ impl GdiAAPainter {
             .context("Failed to initialize GDI+")?;
 
         let hdc_screen = unsafe { GetDC(Some(hwnd)) };
-        let rounded_corner = is_win11();
 
         Ok(Self {
             token,
             hwnd,
             hdc_screen,
-            rounded_corner,
             show: false,
         })
     }
@@ -77,99 +98,117 @@ impl GdiAAPainter {
         let icon_size_max = (ICON_SIZE_BASE as f64 * dpi_scale) as i32;
         let border_size = (WINDOW_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
         let icon_border = (ICON_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
+        let item_gap = (ITEM_GAP_BASE as f64 * dpi_scale) as i32;
 
-        let Coordinate {
-            x,
-            y,
-            width,
-            height,
-            icon_size,
-            item_size,
-        } = Coordinate::new(
+        let coord = Coordinate::new(
             state.apps.len() as i32,
             icon_size_max,
             border_size,
             icon_border,
+            item_gap,
         );
 
-        let corner_radius = if self.rounded_corner {
-            item_size / 4
-        } else {
-            0
-        };
-
+        let corner_diameter = ((coord.item_size as f32) * 0.42).max(8.0);
         let hwnd = self.hwnd;
         let hdc_screen = self.hdc_screen;
 
-        let (fg_color, bg_color) = theme_color(is_light_theme());
-
         unsafe {
             let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-            let bitmap_mem = CreateCompatibleBitmap(hdc_screen, width, height);
-            SelectObject(hdc_mem, bitmap_mem.into());
+            let (bitmap_mem, bits) = match create_transparent_dib(hdc_mem, coord.width, coord.height)
+            {
+                Some(dib) => dib,
+                None => {
+                    let _ = DeleteDC(hdc_mem);
+                    return;
+                }
+            };
+            let prev_obj = SelectObject(hdc_mem, bitmap_mem.into());
 
-            let mut graphics = GpGraphics::default();
-            let mut graphics_ptr: *mut GpGraphics = &mut graphics;
-            GdipCreateFromHDC(hdc_mem, &mut graphics_ptr as _);
-            GdipSetSmoothingMode(graphics_ptr, SmoothingModeAntiAlias);
-            GdipSetInterpolationMode(graphics_ptr, InterpolationModeHighQualityBicubic);
-
-            let mut bg_pen = GpPen::default();
-            let mut bg_pen_ptr: *mut GpPen = &mut bg_pen;
-            GdipCreatePen1(ALPHA_MASK | bg_color, 0.0, Unit(0), &mut bg_pen_ptr as _);
-
-            let mut bg_brush = GpBrush::default();
-            let mut bg_brush_ptr: *mut GpBrush = &mut bg_brush;
-            GdipGetPenBrushFill(bg_pen_ptr, &mut bg_brush_ptr as _);
-
-            if self.rounded_corner {
-                draw_round_rect(
-                    graphics_ptr,
-                    bg_brush_ptr,
-                    0.0,
-                    0.0,
-                    width as f32,
-                    height as f32,
-                    corner_radius as f32,
+            let mut gdi_bitmap_ptr: *mut GpBitmap = std::ptr::null_mut();
+            let mut graphics_ptr: *mut GpGraphics = std::ptr::null_mut();
+            if !bits.is_null() {
+                let bmp_status = GdipCreateBitmapFromScan0(
+                    coord.width,
+                    coord.height,
+                    coord.width * 4,
+                    PIXEL_FORMAT_32BPP_PARGB,
+                    Some(bits as *const u8),
+                    &mut gdi_bitmap_ptr,
                 );
-            } else {
-                GdipFillRectangle(
-                    graphics_ptr,
-                    bg_brush_ptr,
-                    0.0,
-                    0.0,
-                    width as f32,
-                    height as f32,
-                );
+                if bmp_status.0 == 0 && !gdi_bitmap_ptr.is_null() {
+                    let gfx_status = GdipGetImageGraphicsContext(
+                        gdi_bitmap_ptr as *mut GpImage,
+                        &mut graphics_ptr,
+                    );
+                    if gfx_status.0 != 0 || graphics_ptr.is_null() {
+                        GdipDisposeImage(gdi_bitmap_ptr as *mut GpImage);
+                        gdi_bitmap_ptr = std::ptr::null_mut();
+                        graphics_ptr = std::ptr::null_mut();
+                    }
+                }
+            }
+            if graphics_ptr.is_null() {
+                GdipCreateFromHDC(hdc_mem, &mut graphics_ptr);
             }
 
-            let icons_width = item_size * state.apps.len() as i32;
-            let icons_height = item_size;
-            let bitmap_icons = draw_icons(
-                state,
-                hdc_screen,
-                icon_size,
-                icon_border,
-                icons_width,
-                icons_height,
-                corner_radius,
-                fg_color,
-                bg_color,
-            );
+            GdipSetSmoothingMode(graphics_ptr, SmoothingModeAntiAlias);
+            GdipSetPixelOffsetMode(graphics_ptr, PixelOffsetModeHighQuality);
+            GdipSetInterpolationMode(graphics_ptr, InterpolationModeHighQualityBicubic);
+            GdipSetTextRenderingHint(graphics_ptr, TextRenderingHintAntiAliasGridFit);
+            // GDI+ defaults TextContrast to 4 (gamma 1.4), which is tuned for dark text
+            // on light surfaces and washes out small white glyphs on red/dark badges.
+            GdipSetTextContrast(graphics_ptr, 0);
 
-            let mut bitmap = GpBitmap::default();
-            let mut bitmap_ptr: *mut GpBitmap = &mut bitmap as _;
-            GdipCreateBitmapFromHBITMAP(bitmap_icons, HPALETTE::default(), &mut bitmap_ptr as _);
+            for (i, (icon, _, badge)) in state.apps.iter().enumerate() {
+                let (cx, cy) = coord.cell_origin(i as i32, border_size);
+                let selected = i == state.index;
+                let (fill_argb, border_argb, border_width) = pill_style(selected);
 
-            let image_ptr: *mut GpImage = bitmap_ptr as *mut GpImage;
-            GdipDrawImageRect(
-                graphics_ptr,
-                image_ptr,
-                border_size as f32,
-                border_size as f32,
-                icons_width as f32,
-                icons_height as f32,
-            );
+                draw_pill(
+                    graphics_ptr,
+                    cx as f32,
+                    cy as f32,
+                    coord.item_size as f32,
+                    coord.item_size as f32,
+                    corner_diameter,
+                    fill_argb,
+                    border_argb,
+                    border_width * dpi_scale as f32,
+                );
+
+                let mut icon_bitmap_ptr: *mut GpBitmap = std::ptr::null_mut();
+                let status = GdipCreateBitmapFromHICON(*icon, &mut icon_bitmap_ptr);
+                if status.0 == 0 && !icon_bitmap_ptr.is_null() {
+                    let image_ptr = icon_bitmap_ptr as *mut GpImage;
+                    let ix = (cx + icon_border) as f32;
+                    let iy = (cy + icon_border) as f32;
+                    GdipDrawImageRect(
+                        graphics_ptr,
+                        image_ptr,
+                        ix,
+                        iy,
+                        coord.icon_size as f32,
+                        coord.icon_size as f32,
+                    );
+                    GdipDisposeImage(image_ptr);
+                }
+
+                if let Some(badge) = badge {
+                    draw_badge(
+                        graphics_ptr,
+                        cx as f32,
+                        cy as f32,
+                        coord.item_size as f32,
+                        badge,
+                        dpi_scale as f32,
+                    );
+                }
+            }
+
+            GdipDeleteGraphics(graphics_ptr);
+            if !gdi_bitmap_ptr.is_null() {
+                GdipDisposeImage(gdi_bitmap_ptr as *mut GpImage);
+            }
 
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as _,
@@ -180,10 +219,13 @@ impl GdiAAPainter {
             let _ = UpdateLayeredWindow(
                 hwnd,
                 Some(hdc_screen),
-                Some(&POINT { x, y }),
+                Some(&POINT {
+                    x: coord.x,
+                    y: coord.y,
+                }),
                 Some(&SIZE {
-                    cx: width,
-                    cy: height,
+                    cx: coord.width,
+                    cy: coord.height,
                 }),
                 Some(hdc_mem),
                 Some(&POINT::default()),
@@ -192,12 +234,7 @@ impl GdiAAPainter {
                 ULW_ALPHA,
             );
 
-            GdipDisposeImage(image_ptr);
-            GdipDeleteBrush(bg_brush_ptr);
-            GdipDeletePen(bg_pen_ptr);
-            GdipDeleteGraphics(graphics_ptr);
-
-            let _ = DeleteObject(bitmap_icons.into());
+            SelectObject(hdc_mem, prev_obj);
             let _ = DeleteObject(bitmap_mem.into());
             let _ = DeleteDC(hdc_mem);
         }
@@ -230,23 +267,26 @@ impl GdiAAPainter {
         let icon_size_max = (ICON_SIZE_BASE as f64 * dpi_scale) as i32;
         let border_size = (WINDOW_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
         let icon_border = (ICON_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
+        let item_gap = (ITEM_GAP_BASE as f64 * dpi_scale) as i32;
 
-        let Coordinate {
-            x, y, item_size, ..
-        } = Coordinate::new(
+        let coord = Coordinate::new(
             state.apps.len() as i32,
             icon_size_max,
             border_size,
             icon_border,
+            item_gap,
         );
 
-        let xpos = cursor_pos.x - x;
-        let ypos = cursor_pos.y - y;
+        let xpos = cursor_pos.x - coord.x;
+        let ypos = cursor_pos.y - coord.y;
 
-        let cy = border_size;
         for (i, _) in state.apps.iter().enumerate() {
-            let cx = border_size + item_size * (i as i32);
-            if xpos >= cx && xpos < cx + item_size && ypos >= cy && ypos < cy + item_size {
+            let (cx, cy) = coord.cell_origin(i as i32, border_size);
+            if xpos >= cx
+                && xpos < cx + coord.item_size
+                && ypos >= cy
+                && ypos < cy + coord.item_size
+            {
                 return Some(i);
             }
         }
@@ -263,168 +303,253 @@ impl Drop for GdiAAPainter {
     }
 }
 
-const fn theme_color(light_theme: bool) -> (u32, u32) {
-    match light_theme {
-        true => (FG_LIGHT_COLOR, BG_LIGHT_COLOR),
-        false => (FG_DARK_COLOR, BG_DARK_COLOR),
+unsafe fn create_transparent_dib(hdc: HDC, width: i32, height: i32) -> Option<(HBITMAP, *mut u8)> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbitmap = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    if !bits.is_null() && width > 0 && height > 0 {
+        std::ptr::write_bytes(bits as *mut u8, 0, (width * height * 4) as usize);
     }
-}
-
-unsafe fn draw_round_rect(
-    graphic_ptr: *mut GpGraphics,
-    brush_ptr: *mut GpBrush,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    corner_radius: f32,
-) {
-    unsafe {
-        let mut path = GpPath::default();
-        let mut path_ptr: *mut GpPath = &mut path;
-        GdipCreatePath(FillModeAlternate, &mut path_ptr as _);
-        GdipAddPathArc(
-            path_ptr,
-            left,
-            top,
-            corner_radius,
-            corner_radius,
-            180.0,
-            90.0,
-        );
-        GdipAddPathArc(
-            path_ptr,
-            right - corner_radius,
-            top,
-            corner_radius,
-            corner_radius,
-            270.0,
-            90.0,
-        );
-        GdipAddPathArc(
-            path_ptr,
-            right - corner_radius,
-            bottom - corner_radius,
-            corner_radius,
-            corner_radius,
-            0.0,
-            90.0,
-        );
-        GdipAddPathArc(
-            path_ptr,
-            left,
-            bottom - corner_radius,
-            corner_radius,
-            corner_radius,
-            90.0,
-            90.0,
-        );
-        GdipClosePathFigure(path_ptr);
-        GdipFillPath(graphic_ptr, brush_ptr, path_ptr);
-        GdipDeletePath(path_ptr);
-    }
+    Some((hbitmap, bits as *mut u8))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_icons(
-    state: &SwitchAppsState,
-    hdc_screen: HDC,
-    icon_size: i32,
-    icon_border: i32,
-    width: i32,
-    height: i32,
-    corner_radius: i32,
-    fg_color: u32,
-    bg_color: u32,
-) -> HBITMAP {
-    let scaled_width = width * SCALE_FACTOR;
-    let scaled_height = height * SCALE_FACTOR;
-    let scaled_corner_radius = corner_radius * SCALE_FACTOR;
-    let scaled_border_size = icon_border * SCALE_FACTOR;
-    let scaled_icon_inner_size = icon_size * SCALE_FACTOR;
-    let scaled_icon_outer_size = scaled_icon_inner_size + scaled_border_size * 2;
+unsafe fn draw_pill(
+    graphics_ptr: *mut GpGraphics,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    corner_diameter: f32,
+    fill_argb: u32,
+    border_argb: u32,
+    border_width: f32,
+) {
+    let inset = border_width * 0.5;
+    let left = x + inset;
+    let top = y + inset;
+    let right = x + width - inset;
+    let bottom = y + height - inset;
+    let d = corner_diameter.min(right - left).min(bottom - top);
 
-    unsafe {
-        let hdc_tmp = CreateCompatibleDC(Some(hdc_screen));
-        let bitmap_tmp = CreateCompatibleBitmap(hdc_screen, width, height);
-        SelectObject(hdc_tmp, bitmap_tmp.into());
+    let mut path_ptr: *mut GpPath = std::ptr::null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path_ptr);
+    GdipAddPathArc(path_ptr, left, top, d, d, 180.0, 90.0);
+    GdipAddPathArc(path_ptr, right - d, top, d, d, 270.0, 90.0);
+    GdipAddPathArc(path_ptr, right - d, bottom - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path_ptr, left, bottom - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path_ptr);
 
-        let hdc_scaled = CreateCompatibleDC(Some(hdc_screen));
-        let bitmap_scaled = CreateCompatibleBitmap(hdc_screen, scaled_width, scaled_height);
-        SelectObject(hdc_scaled, bitmap_scaled.into());
+    let mut solid_fill_ptr: *mut GpSolidFill = std::ptr::null_mut();
+    GdipCreateSolidFill(fill_argb, &mut solid_fill_ptr);
+    GdipFillPath(graphics_ptr, solid_fill_ptr as *mut GpBrush, path_ptr);
+    GdipDeleteBrush(solid_fill_ptr as *mut GpBrush);
 
-        let fg_brush = CreateSolidBrush(COLORREF(fg_color));
-        let bg_brush = CreateSolidBrush(COLORREF(bg_color));
+    if border_width > 0.0 {
+        let mut pen_ptr: *mut GpPen = std::ptr::null_mut();
+        GdipCreatePen1(border_argb, border_width, UnitPixel, &mut pen_ptr);
+        GdipDrawPath(graphics_ptr, pen_ptr, path_ptr);
+        GdipDeletePen(pen_ptr);
+    }
 
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: scaled_width,
-            bottom: scaled_height,
-        };
+    GdipDeletePath(path_ptr);
+}
 
-        FillRect(hdc_scaled, &rect, bg_brush);
+unsafe fn measure_text_width(
+    graphics_ptr: *mut GpGraphics,
+    text: &str,
+    font_ptr: *mut GpFont,
+    format_ptr: *mut GpStringFormat,
+) -> f32 {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let layout = RectF {
+        X: 0.0,
+        Y: 0.0,
+        Width: 1000.0,
+        Height: 100.0,
+    };
+    let mut bound = RectF::default();
+    GdipMeasureString(
+        graphics_ptr,
+        PCWSTR(wide.as_ptr()),
+        (wide.len() - 1) as i32,
+        font_ptr,
+        &layout,
+        format_ptr,
+        &mut bound,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    bound.Width
+}
 
-        for (i, (icon, _)) in state.apps.iter().enumerate() {
-            // draw the box for selected icon
-            if i == state.index {
-                let left = scaled_icon_outer_size * (i as i32);
-                let top = 0;
-                let right = left + scaled_icon_outer_size;
-                let bottom = top + scaled_icon_outer_size;
-                let rgn = CreateRoundRectRgn(
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    scaled_corner_radius,
-                    scaled_corner_radius,
-                );
-                let _ = FillRgn(hdc_scaled, rgn, fg_brush);
-                let _ = DeleteObject(rgn.into());
+unsafe fn draw_badge(
+    graphics_ptr: *mut GpGraphics,
+    cell_x: f32,
+    cell_y: f32,
+    cell_size: f32,
+    badge: &AppBadge,
+    dpi_scale: f32,
+) {
+    let mut font_family_ptr: *mut GpFontFamily = std::ptr::null_mut();
+    GdipCreateFontFamilyFromName(w!("Segoe UI"), std::ptr::null_mut(), &mut font_family_ptr);
+    if font_family_ptr.is_null() {
+        return;
+    }
+
+    let mut generic_typo_ptr: *mut GpStringFormat = std::ptr::null_mut();
+    GdipStringFormatGetGenericTypographic(&mut generic_typo_ptr);
+    let mut format_ptr: *mut GpStringFormat = std::ptr::null_mut();
+    if !generic_typo_ptr.is_null() {
+        // Note: `GdipStringFormatGetGenericTypographic` returns a GDI+-owned singleton;
+        // clone it and never delete `generic_typo_ptr`.
+        GdipCloneStringFormat(generic_typo_ptr, &mut format_ptr);
+    }
+    if format_ptr.is_null() {
+        GdipDeleteFontFamily(font_family_ptr);
+        return;
+    }
+    let mut flags: i32 = 0;
+    GdipGetStringFormatFlags(format_ptr, &mut flags);
+    GdipSetStringFormatFlags(format_ptr, flags | StringFormatFlagsNoWrap.0);
+    GdipSetStringFormatAlign(format_ptr, StringAlignmentCenter);
+    GdipSetStringFormatLineAlign(format_ptr, StringAlignmentCenter);
+
+    let (label, font_ptr, badge_h, badge_w, bx, by) = match badge {
+        AppBadge::Number(text) => {
+            let badge_h = (25.0 * dpi_scale).round();
+            let font_size = (15.0 * dpi_scale).round().max(11.0);
+            let h_pad = (12.0 * dpi_scale).round();
+            let mut font_ptr: *mut GpFont = std::ptr::null_mut();
+            GdipCreateFont(
+                font_family_ptr,
+                font_size,
+                FontStyleBold.0,
+                UnitPixel,
+                &mut font_ptr,
+            );
+            if font_ptr.is_null() {
+                GdipDeleteStringFormat(format_ptr);
+                GdipDeleteFontFamily(font_family_ptr);
+                return;
+            }
+            let measured_w = measure_text_width(graphics_ptr, text, font_ptr, format_ptr);
+
+            let badge_w = (measured_w + h_pad).ceil().max(badge_h);
+            let overhang = (4.0 * dpi_scale).round();
+            let bx = (cell_x + cell_size - badge_w + overhang).round();
+            let by = (cell_y - overhang).round();
+            (text.clone(), font_ptr, badge_h, badge_w, bx, by)
+        }
+        AppBadge::Text(raw_label) => {
+            let badge_h = (21.0 * dpi_scale).round();
+            let font_size = (12.0 * dpi_scale).round().max(10.0);
+            let max_badge_w = (cell_size + 4.0 * dpi_scale).round();
+            let h_pad = (12.0 * dpi_scale).round();
+
+            let mut font_ptr: *mut GpFont = std::ptr::null_mut();
+            GdipCreateFont(
+                font_family_ptr,
+                font_size,
+                FontStyleBold.0,
+                UnitPixel,
+                &mut font_ptr,
+            );
+            if font_ptr.is_null() {
+                GdipDeleteStringFormat(format_ptr);
+                GdipDeleteFontFamily(font_family_ptr);
+                return;
             }
 
-            let cx = scaled_border_size + scaled_icon_outer_size * (i as i32);
-            let _ = DrawIconEx(
-                hdc_scaled,
-                cx,
-                scaled_border_size,
-                *icon,
-                scaled_icon_inner_size,
-                scaled_icon_inner_size,
-                0,
-                None,
-                DI_NORMAL,
-            );
+            let mut display = raw_label.clone();
+            let mut measured_w = measure_text_width(graphics_ptr, &display, font_ptr, format_ptr);
+            if measured_w + h_pad > max_badge_w {
+                let mut chars: Vec<char> = raw_label.chars().collect();
+                while chars.len() > 1 {
+                    chars.pop();
+                    display = format!("{}…", chars.iter().collect::<String>().trim_end());
+                    measured_w = measure_text_width(graphics_ptr, &display, font_ptr, format_ptr);
+                    if measured_w + h_pad <= max_badge_w {
+                        break;
+                    }
+                }
+            }
+
+            let badge_w = (measured_w + h_pad).ceil().max(badge_h).min(max_badge_w);
+            let overhang = (4.0 * dpi_scale).round();
+            let bx = (cell_x + cell_size - badge_w + overhang)
+                .max((cell_x - 2.0 * dpi_scale).round())
+                .round();
+            let by = (cell_y - overhang).round();
+            (display, font_ptr, badge_h, badge_w, bx, by)
         }
+    };
 
-        SetStretchBltMode(hdc_tmp, HALFTONE);
-        let _ = StretchBlt(
-            hdc_tmp,
-            0,
-            0,
-            width,
-            height,
-            Some(hdc_scaled),
-            0,
-            0,
-            scaled_width,
-            scaled_height,
-            SRCCOPY,
-        );
+    let (fill_argb, ring_argb, text_argb) = badge_style();
+    draw_pill(
+        graphics_ptr,
+        bx,
+        by,
+        badge_w,
+        badge_h,
+        badge_h,
+        fill_argb,
+        ring_argb,
+        1.3 * dpi_scale,
+    );
 
-        let _ = DeleteObject(fg_brush.into());
-        let _ = DeleteObject(bg_brush.into());
-        let _ = DeleteObject(bitmap_scaled.into());
-        let _ = DeleteDC(hdc_scaled);
-        let _ = DeleteDC(hdc_tmp);
+    let mut text_brush_ptr: *mut GpSolidFill = std::ptr::null_mut();
+    GdipCreateSolidFill(text_argb, &mut text_brush_ptr);
 
-        bitmap_tmp
-    }
+    let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    let layout = RectF {
+        X: bx,
+        Y: by,
+        Width: badge_w,
+        Height: badge_h,
+    };
+    GdipDrawString(
+        graphics_ptr,
+        PCWSTR(wide.as_ptr()),
+        (wide.len() - 1) as i32,
+        font_ptr,
+        &layout,
+        format_ptr,
+        text_brush_ptr as *const GpBrush,
+    );
+
+    GdipDeleteBrush(text_brush_ptr as *mut GpBrush);
+    GdipDeleteStringFormat(format_ptr);
+    GdipDeleteFont(font_ptr);
+    GdipDeleteFontFamily(font_family_ptr);
 }
 
 fn get_dpi_scale(hwnd: HWND) -> f64 {
     unsafe {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_ok() {
+            let hmonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            if !hmonitor.is_invalid() {
+                let mut dpi_x: u32 = 0;
+                let mut dpi_y: u32 = 0;
+                if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                    && dpi_x > 0
+                {
+                    return dpi_x as f64 / 96.0;
+                }
+            }
+        }
         let dpi = GetDpiForWindow(hwnd);
         if dpi == 0 {
             1.0
@@ -441,20 +566,33 @@ struct Coordinate {
     height: i32,
     icon_size: i32,
     item_size: i32,
+    item_gap: i32,
 }
 
 impl Coordinate {
-    fn new(num_apps: i32, icon_size_max: i32, border_size: i32, icon_border: i32) -> Self {
+    fn new(
+        num_apps: i32,
+        icon_size_max: i32,
+        border_size: i32,
+        icon_border: i32,
+        item_gap: i32,
+    ) -> Self {
         let monitor_rect = get_moinitor_rect();
         let monitor_width = monitor_rect.right - monitor_rect.left;
         let monitor_height = monitor_rect.bottom - monitor_rect.top;
 
-        let icon_size =
-            ((monitor_width - 2 * border_size) / num_apps - icon_border * 2).min(icon_size_max);
+        let cols = num_apps.clamp(1, MAX_ICONS_PER_ROW);
+        let rows = (num_apps.max(1) + MAX_ICONS_PER_ROW - 1) / MAX_ICONS_PER_ROW;
+
+        let max_w_icon =
+            (monitor_width - 2 * border_size - (cols - 1) * item_gap) / cols - icon_border * 2;
+        let max_h_icon =
+            (monitor_height - 2 * border_size - (rows - 1) * item_gap) / rows - icon_border * 2;
+        let icon_size = max_w_icon.min(max_h_icon).min(icon_size_max).max(16);
 
         let item_size = icon_size + icon_border * 2;
-        let width = item_size * num_apps + border_size * 2;
-        let height = item_size + border_size * 2;
+        let width = cols * item_size + (cols - 1) * item_gap + border_size * 2;
+        let height = rows * item_size + (rows - 1) * item_gap + border_size * 2;
         let x = monitor_rect.left + (monitor_width - width) / 2;
         let y = monitor_rect.top + (monitor_height - height) / 2;
 
@@ -465,6 +603,14 @@ impl Coordinate {
             height,
             icon_size,
             item_size,
+            item_gap,
         }
+    }
+
+    fn cell_origin(&self, index: i32, border_size: i32) -> (i32, i32) {
+        let col = index % MAX_ICONS_PER_ROW;
+        let row = index / MAX_ICONS_PER_ROW;
+        let stride = self.item_size + self.item_gap;
+        (border_size + col * stride, border_size + row * stride)
     }
 }

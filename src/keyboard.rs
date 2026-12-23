@@ -1,7 +1,8 @@
 use crate::{
     app::{
-        WM_USER_SWITCH_APPS, WM_USER_SWITCH_APPS_CANCEL, WM_USER_SWITCH_APPS_DONE,
-        WM_USER_SWITCH_WINDOWS, WM_USER_SWITCH_WINDOWS_DONE,
+        SWITCH_APPS_DOWN, SWITCH_APPS_NEXT, SWITCH_APPS_PREV, SWITCH_APPS_UP, WM_USER_SWITCH_APPS,
+        WM_USER_SWITCH_APPS_CANCEL, WM_USER_SWITCH_APPS_DONE, WM_USER_SWITCH_WINDOWS,
+        WM_USER_SWITCH_WINDOWS_DONE,
     },
     config::{Hotkey, SWITCH_APPS_HOTKEY_ID, SWITCH_WINDOWS_HOTKEY_ID},
     foreground::IS_FOREGROUND_IN_BLACKLIST,
@@ -10,33 +11,40 @@ use crate::{
 use anyhow::{anyhow, Result};
 use indexmap::IndexSet;
 use parking_lot::Mutex;
-use std::sync::LazyLock;
+use std::sync::{
+    atomic::{AtomicIsize, Ordering},
+    mpsc, LazyLock,
+};
+use std::thread::{self, JoinHandle};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Input::KeyboardAndMouse::{SCANCODE_LSHIFT, SCANCODE_RSHIFT},
         WindowsAndMessaging::{
-            CallNextHookEx, SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-            KBDLLHOOKSTRUCT, LLKHF_UP, SMTO_ABORTIFHUNG, WH_KEYBOARD_LL,
+            CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW,
+            PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+            KBDLLHOOKSTRUCT, LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_QUIT, WM_USER,
         },
     },
 };
 
 static KEYBOARD_STATE: LazyLock<Mutex<Vec<HotKeyState>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-static mut WINDOW: HWND = HWND(0 as _);
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+// Hook-thread-only state (accessed exclusively inside keyboard_proc on the dedicated hook thread).
 static mut IS_SHIFT_PRESSED: bool = false;
 static mut IS_SWITCHING_APPS: bool = false;
 static mut PREVIOUS_KEYCODE: u32 = 0;
 
 #[derive(Debug)]
 pub struct KeyboardListener {
-    hook: HHOOK,
+    thread_id: u32,
+    join_handle: Option<JoinHandle<()>>,
 }
 
 impl KeyboardListener {
     pub fn init(hwnd: HWND, hotkeys: &[&Hotkey]) -> Result<Self> {
-        unsafe { WINDOW = hwnd }
+        WINDOW.store(hwnd.0 as isize, Ordering::Release);
 
         let keyboard_state = hotkeys
             .iter()
@@ -47,28 +55,88 @@ impl KeyboardListener {
             .collect();
         *KEYBOARD_STATE.lock() = keyboard_state;
 
-        let hook = unsafe {
-            let hinstance = { GetModuleHandleW(None) }
-                .map_err(|err| anyhow!("Failed to get module handle, {err}"))?;
-            SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(keyboard_proc),
-                Some(hinstance.into()),
-                0,
-            )
-        }
-        .map_err(|err| anyhow!("Failed to set windows hook, {err}"))?;
+        let (tx, rx) = mpsc::sync_channel::<Result<u32>>(1);
+        let join_handle = thread::Builder::new()
+            .name("keyboard-hook".to_string())
+            .spawn(move || {
+                // Reset hook-thread-local state before installing the hook.
+                unsafe {
+                    IS_SHIFT_PRESSED = false;
+                    IS_SWITCHING_APPS = false;
+                    PREVIOUS_KEYCODE = 0;
+                }
+
+                let hinstance = match unsafe { GetModuleHandleW(None) } {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = tx.send(Err(anyhow!("Failed to get module handle, {err}")));
+                        return;
+                    }
+                };
+
+                let hook = match unsafe {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(keyboard_proc),
+                        Some(hinstance.into()),
+                        0,
+                    )
+                } {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = tx.send(Err(anyhow!("Failed to set windows hook, {err}")));
+                        return;
+                    }
+                };
+
+                // Force message queue creation before exposing thread_id so Drop's
+                // PostThreadMessageW(WM_QUIT) can never race queue initialization.
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+                }
+
+                let thread_id = unsafe { GetCurrentThreadId() };
+                if tx.send(Ok(thread_id)).is_err() {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                    return;
+                }
+
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                if !hook.is_invalid() {
+                    let _ = unsafe { UnhookWindowsHookEx(hook) };
+                }
+            })
+            .map_err(|err| anyhow!("Failed to spawn keyboard hook thread, {err}"))?;
+
+        let thread_id = rx
+            .recv()
+            .map_err(|err| anyhow!("Keyboard hook thread exited unexpectedly, {err}"))??;
         info!("keyboard listener start");
 
-        Ok(Self { hook })
+        Ok(Self {
+            thread_id,
+            join_handle: Some(join_handle),
+        })
     }
 }
 
 impl Drop for KeyboardListener {
     fn drop(&mut self) {
         debug!("keyboard listener destroyed");
-        if !self.hook.is_invalid() {
-            let _ = unsafe { UnhookWindowsHookEx(self.hook) };
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -79,20 +147,17 @@ struct HotKeyState {
     is_modifier_pressed: bool,
 }
 
-unsafe fn send_message_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
-    let mut result: usize = 0;
-    let _ = SendMessageTimeoutW(
-        hwnd,
-        msg,
-        wparam,
-        lparam,
-        SMTO_ABORTIFHUNG,
-        500,
-        Some(&mut result as *mut _ as *mut _),
-    );
+unsafe fn post_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let raw = WINDOW.load(Ordering::Acquire);
+    if raw != 0 {
+        let _ = PostMessageW(Some(HWND(raw as _)), msg, wparam, lparam);
+    }
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if code < 0 {
+        return CallNextHookEx(None, code, w_param, l_param);
+    }
     let kbd_data: &KBDLLHOOKSTRUCT = &*(l_param.0 as *const _);
     debug!("keyboard {kbd_data:?}");
     let mut is_modifier = false;
@@ -118,6 +183,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
             }
         }
     }
+    if !send_done_hotkeys.is_empty() {
+        PREVIOUS_KEYCODE = 0;
+    }
     if !is_modifier {
         for state in keyboard_state.iter_mut() {
             if is_key_pressed() && state.is_modifier_pressed {
@@ -138,13 +206,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
                         PREVIOUS_KEYCODE = scan_code;
                         break;
                     } else if [0x48, 0x4b, 0x4d, 0x50].contains(&scan_code) && IS_SWITCHING_APPS {
-                        // arrow keys
-                        let reverse = if scan_code == 0x48 || scan_code == 0x4b {
-                            1
-                        } else {
-                            0
+                        // arrow keys: Up=0x48, Left=0x4b, Right=0x4d, Down=0x50
+                        let direction = match scan_code {
+                            0x48 => SWITCH_APPS_UP,
+                            0x4b => SWITCH_APPS_PREV,
+                            0x50 => SWITCH_APPS_DOWN,
+                            _ => SWITCH_APPS_NEXT,
                         };
-                        send_action_message = Some((id, reverse, false));
+                        send_action_message = Some((id, direction, false));
                         break;
                     }
                 }
@@ -155,25 +224,25 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
 
     for id in send_done_hotkeys {
         if id == SWITCH_APPS_HOTKEY_ID {
-            send_message_timeout(WINDOW, WM_USER_SWITCH_APPS_DONE, WPARAM(0), LPARAM(0));
+            post_message(WM_USER_SWITCH_APPS_DONE, WPARAM(0), LPARAM(0));
             IS_SWITCHING_APPS = false;
         } else if id == SWITCH_WINDOWS_HOTKEY_ID {
-            send_message_timeout(WINDOW, WM_USER_SWITCH_WINDOWS_DONE, WPARAM(0), LPARAM(0));
+            post_message(WM_USER_SWITCH_WINDOWS_DONE, WPARAM(0), LPARAM(0));
         }
     }
 
     if let Some((id, reverse, is_cancel)) = send_action_message {
         if id == SWITCH_APPS_HOTKEY_ID {
             if is_cancel {
-                send_message_timeout(WINDOW, WM_USER_SWITCH_APPS_CANCEL, WPARAM(0), LPARAM(0));
+                post_message(WM_USER_SWITCH_APPS_CANCEL, WPARAM(0), LPARAM(0));
                 IS_SWITCHING_APPS = false;
             } else {
-                send_message_timeout(WINDOW, WM_USER_SWITCH_APPS, WPARAM(0), LPARAM(reverse));
+                post_message(WM_USER_SWITCH_APPS, WPARAM(0), LPARAM(reverse));
                 IS_SWITCHING_APPS = true;
             }
             return LRESULT(1);
         } else if id == SWITCH_WINDOWS_HOTKEY_ID {
-            send_message_timeout(WINDOW, WM_USER_SWITCH_WINDOWS, WPARAM(0), LPARAM(reverse));
+            post_message(WM_USER_SWITCH_WINDOWS, WPARAM(0), LPARAM(reverse));
             IS_SWITCHING_APPS = false;
             return LRESULT(1);
         }

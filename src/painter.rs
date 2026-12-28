@@ -1,10 +1,11 @@
 use crate::app::{AppBadge, SwitchAppsState};
+use crate::preview::PreviewWindow;
 use crate::utils::{check_error, get_moinitor_rect};
 
 use anyhow::{Context, Result};
 use windows::core::{w, PCWSTR};
 use windows::Win32::{
-    Foundation::{COLORREF, HWND, POINT, SIZE},
+    Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
     Graphics::{
         Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, MonitorFromPoint,
@@ -71,6 +72,7 @@ pub struct GdiAAPainter {
     hwnd: HWND,
     hdc_screen: HDC,
     show: bool,
+    preview: PreviewWindow,
 }
 
 impl GdiAAPainter {
@@ -84,12 +86,14 @@ impl GdiAAPainter {
             .context("Failed to initialize GDI+")?;
 
         let hdc_screen = unsafe { GetDC(Some(hwnd)) };
+        let preview = PreviewWindow::new(hwnd)?;
 
         Ok(Self {
             token,
             hwnd,
             hdc_screen,
             show: false,
+            preview,
         })
     }
 
@@ -106,6 +110,7 @@ impl GdiAAPainter {
             border_size,
             icon_border,
             item_gap,
+            dpi_scale,
         );
 
         let corner_diameter = ((coord.item_size as f32) * 0.42).max(8.0);
@@ -239,17 +244,24 @@ impl GdiAAPainter {
             let _ = DeleteDC(hdc_mem);
         }
 
-        if self.show {
-            return;
+        if !self.show {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetFocus(Some(self.hwnd));
+            }
+            self.show = true;
         }
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetFocus(Some(self.hwnd));
+
+        if let Some((_, target_hwnd, _)) = state.apps.get(state.index) {
+            self.preview
+                .show(*target_hwnd, coord.monitor_rect, coord.y, dpi_scale);
+        } else {
+            self.preview.hide();
         }
-        self.show = true;
     }
 
     pub fn unpaint(&mut self, _state: SwitchAppsState) {
+        self.preview.hide();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -275,6 +287,7 @@ impl GdiAAPainter {
             border_size,
             icon_border,
             item_gap,
+            dpi_scale,
         );
 
         let xpos = cursor_pos.x - coord.x;
@@ -560,6 +573,7 @@ fn get_dpi_scale(hwnd: HWND) -> f64 {
 }
 
 struct Coordinate {
+    monitor_rect: RECT,
     x: i32,
     y: i32,
     width: i32,
@@ -576,6 +590,7 @@ impl Coordinate {
         border_size: i32,
         icon_border: i32,
         item_gap: i32,
+        dpi_scale: f64,
     ) -> Self {
         let monitor_rect = get_moinitor_rect();
         let monitor_width = monitor_rect.right - monitor_rect.left;
@@ -594,9 +609,17 @@ impl Coordinate {
         let width = cols * item_size + (cols - 1) * item_gap + border_size * 2;
         let height = rows * item_size + (rows - 1) * item_gap + border_size * 2;
         let x = monitor_rect.left + (monitor_width - width) / 2;
-        let y = monitor_rect.top + (monitor_height - height) / 2;
+
+        let centered_y = monitor_rect.top + (monitor_height - height) / 2;
+        let top_margin = (16.0 * dpi_scale).round() as i32;
+        let min_y = monitor_rect.top
+            + top_margin
+            + PreviewWindow::max_reserved_height(monitor_height, dpi_scale);
+        let max_y = (monitor_rect.bottom - top_margin - height).max(monitor_rect.top);
+        let y = centered_y.max(min_y).min(max_y);
 
         Self {
+            monitor_rect,
             x,
             y,
             width,

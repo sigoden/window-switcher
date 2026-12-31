@@ -22,13 +22,14 @@ use windows::Win32::{
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE},
+        Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE},
         Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
         WindowsAndMessaging::{
             EnumWindows, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
             GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA, GW_OWNER,
-            SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_ICONIC, WS_VISIBLE,
+            IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA,
+            GW_ENABLEDPOPUP, GW_OWNER, SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_ICONIC, WS_VISIBLE,
         },
     },
 };
@@ -78,6 +79,16 @@ fn is_cloaked_window(hwnd: HWND, only_current_desktop: bool) -> bool {
 pub fn is_small_window(hwnd: HWND) -> bool {
     let (width, height) = get_window_size(hwnd);
     width < 120 || height < 90
+}
+
+/// Gets the dialog that blocks the window until it is closed.
+fn get_blocking_dialog(hwnd: HWND) -> Option<HWND> {
+    if unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+        return None;
+    }
+    let dialog = unsafe { GetWindow(hwnd, GW_ENABLEDPOPUP) }.unwrap_or_default();
+    (!dialog.is_invalid() && dialog != hwnd && unsafe { IsWindowVisible(dialog) }.as_bool())
+        .then_some(dialog)
 }
 
 pub fn get_moinitor_rect() -> RECT {
@@ -385,7 +396,7 @@ pub fn set_foreground_window(hwnd: HWND) {
 
         SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
 
-        let _ = SetForegroundWindow(hwnd);
+        let _ = SetForegroundWindow(get_blocking_dialog(hwnd).unwrap_or(hwnd));
     };
 }
 
@@ -462,6 +473,11 @@ pub fn list_windows(
         }
         owner_hwnds.push(get_owner_window(hwnd))
     }
+    // A window waiting for its dialog cannot be used, so only list the dialog.
+    let dialog_hwnds: Vec<HWND> = valid_hwnds.iter().map(|(hwnd, _)| *hwnd).collect();
+    valid_hwnds.retain(|(hwnd, _)| {
+        !get_blocking_dialog(*hwnd).is_some_and(|dialog| dialog_hwnds.contains(&dialog))
+    });
     for (hwnd, title) in valid_hwnds.into_iter() {
         let mut pid = get_window_pid(hwnd);
         let mut module_path = get_module_path(pid).unwrap_or_default();

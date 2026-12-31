@@ -28,14 +28,14 @@ use windows::Win32::{
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE},
+        Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE},
         Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
         WindowsAndMessaging::{
             EnumWindows, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
             GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA, GW_OWNER,
-            SW_RESTORE, WINDOWPLACEMENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_ICONIC, WS_VISIBLE,
+            IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA,
+            GW_ENABLEDPOPUP, GW_OWNER, SW_RESTORE, WINDOWPLACEMENT, WS_CAPTION, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_ICONIC, WS_VISIBLE,
         },
     },
 };
@@ -87,13 +87,30 @@ pub fn is_small_window(hwnd: HWND) -> bool {
     width < 120 || height < 90
 }
 
-/// Whether the window covers its whole monitor and can be activated, e.g. a fullscreen game.
-fn is_fullscreen_window(hwnd: HWND) -> bool {
+/// Whether the window never takes the focus, e.g. a performance overlay.
+fn is_overlay_window(hwnd: HWND) -> bool {
     let exstyle = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    // Overlays also cover the monitor, but they never take the focus.
-    if exstyle & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
-        return false;
+    exstyle & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+}
+
+/// Whether the window has a title bar, unlike popups and docks.
+fn has_caption(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
+/// Gets the dialog that blocks the window until it is closed.
+fn get_blocking_dialog(hwnd: HWND) -> Option<HWND> {
+    if unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+        return None;
     }
+    let dialog = unsafe { GetWindow(hwnd, GW_ENABLEDPOPUP) }.unwrap_or_default();
+    (!dialog.is_invalid() && dialog != hwnd && unsafe { IsWindowVisible(dialog) }.as_bool())
+        .then_some(dialog)
+}
+
+/// Whether the window covers its whole monitor, e.g. a fullscreen game.
+fn is_fullscreen_window(hwnd: HWND) -> bool {
     let rect = get_monitor_info_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
     let (width, height) = if is_iconic_window(hwnd) {
         get_window_size(hwnd)
@@ -435,7 +452,7 @@ pub fn set_foreground_window(hwnd: HWND) {
 
         SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
 
-        let _ = SetForegroundWindow(hwnd);
+        let _ = SetForegroundWindow(get_blocking_dialog(hwnd).unwrap_or(hwnd));
     };
 }
 
@@ -495,24 +512,38 @@ pub fn list_windows(
     unsafe { EnumWindows(Some(enum_window), LPARAM(&mut hwnds as *mut _ as isize)) }
         .map_err(|e| anyhow!("Fail to get windows {}", e))?;
     let mut valid_hwnds = vec![];
+    let mut always_on_top_hwnds = vec![];
     let mut owner_hwnds = vec![];
     for hwnd in hwnds.iter().cloned() {
         let (is_visible, is_iconic, is_tool, is_topmost) = get_window_state(hwnd);
         let ok = is_visible
             && (if ignore_minimal { !is_iconic } else { true })
             && !is_tool
-            && (!is_topmost || is_fullscreen_window(hwnd))
+            && (!is_topmost
+                || !is_overlay_window(hwnd) && (is_fullscreen_window(hwnd) || has_caption(hwnd)))
             && !is_cloaked_window(hwnd, only_current_desktop)
             && !is_small_window(hwnd);
         if ok {
             let title = get_window_title(hwnd);
             if !title.is_empty() && title != "Windows Input Experience" {
-                valid_hwnds.push((hwnd, title));
+                if is_topmost && !is_fullscreen_window(hwnd) {
+                    always_on_top_hwnds.push((hwnd, title));
+                } else {
+                    valid_hwnds.push((hwnd, title));
+                }
             }
         }
         owner_hwnds.push(get_owner_window(hwnd))
     }
-    // Topmost windows are enumerated first even when another window is in use.
+    // Always on top windows are enumerated first no matter when they were used,
+    // so list them last to not get in the way of the recent windows.
+    valid_hwnds.append(&mut always_on_top_hwnds);
+    // A window waiting for its dialog cannot be used, so only list the dialog.
+    let dialog_hwnds: Vec<HWND> = valid_hwnds.iter().map(|(hwnd, _)| *hwnd).collect();
+    valid_hwnds.retain(|(hwnd, _)| {
+        !get_blocking_dialog(*hwnd).is_some_and(|dialog| dialog_hwnds.contains(&dialog))
+    });
+    // The window in use always comes first, even if a topmost window is above it.
     let foreground_hwnd = get_foreground_window();
     if let Some(i) = valid_hwnds
         .iter()

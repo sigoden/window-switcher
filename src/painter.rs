@@ -1,15 +1,18 @@
-use crate::app::SwitchAppsState;
-use crate::utils::{check_error, get_moinitor_rect, is_light_theme, is_win11};
+use crate::app::{SwitchAppsState, WindowListState};
+use crate::utils::{check_error, get_moinitor_rect, is_light_theme, is_win11, to_wstring};
 
 use anyhow::{Context, Result};
+use windows::core::w;
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
     Graphics::{
         Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, CreateRoundRectRgn, CreateSolidBrush,
-            DeleteDC, DeleteObject, FillRect, FillRgn, GetDC, ReleaseDC, SelectObject,
-            SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HALFTONE,
-            HBITMAP, HDC, HPALETTE, SRCCOPY,
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
+            CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, FillRgn, GetDC,
+            ReleaseDC, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+            AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+            DEFAULT_CHARSET, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORDBREAK,
+            FW_NORMAL, HALFTONE, HBITMAP, HDC, HPALETTE, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
         },
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP,
@@ -25,8 +28,8 @@ use windows::Win32::{
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            DrawIconEx, GetCursorPos, ShowWindow, UpdateLayeredWindow, DI_NORMAL, SW_HIDE, SW_SHOW,
-            ULW_ALPHA,
+            DrawIconEx, GetCursorPos, ShowWindow, UpdateLayeredWindow, DI_NORMAL, HICON, SW_HIDE,
+            SW_SHOW, ULW_ALPHA,
         },
     },
 };
@@ -35,11 +38,17 @@ pub const BG_DARK_COLOR: u32 = 0x4c4c4c;
 pub const FG_DARK_COLOR: u32 = 0x3b3b3b;
 pub const BG_LIGHT_COLOR: u32 = 0xe0e0e0;
 pub const FG_LIGHT_COLOR: u32 = 0xf2f2f2;
+pub const TEXT_DARK_COLOR: u32 = 0xffffff;
+pub const TEXT_LIGHT_COLOR: u32 = 0x1a1a1a;
 pub const ALPHA_MASK: u32 = 0xff000000;
 pub const WINDOW_BORDER_SIZE_BASE: i32 = 10;
 pub const ICON_BORDER_SIZE_BASE: i32 = 4;
 pub const SCALE_FACTOR: i32 = 6;
 pub const SCALED_ICON_SIZE_MAX: i32 = 384;
+pub const LIST_ITEM_WIDTH_BASE: i32 = 200;
+pub const LIST_TEXT_HEIGHT_BASE: i32 = 44;
+pub const LIST_PADDING_BASE: i32 = 12;
+pub const LIST_FONT_SIZE_BASE: i32 = 16;
 
 // GDI Antialiasing Painter
 pub struct GdiAAPainter {
@@ -100,10 +109,72 @@ impl GdiAAPainter {
             0
         };
 
+        let (fg_color, bg_color) = theme_color(is_light_theme());
+
+        let bitmap_icons = draw_icons(
+            state,
+            self.hdc_screen,
+            icon_size,
+            icon_border,
+            item_size * state.apps.len() as i32,
+            item_size,
+            corner_radius,
+            fg_color,
+            bg_color,
+        );
+        self.show_panel(
+            bitmap_icons,
+            RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+            border_size,
+            corner_radius,
+            bg_color,
+        );
+    }
+
+    pub fn paint_window_list(&mut self, state: &WindowListState) {
+        let layout = self.window_list_layout(state);
+        let light_theme = is_light_theme();
+        let (_, bg_color) = theme_color(light_theme);
+        let corner_radius = if self.rounded_corner {
+            layout.item_height / 8
+        } else {
+            0
+        };
+        let bitmap_list = draw_window_list(
+            state,
+            self.hdc_screen,
+            &layout,
+            corner_radius,
+            get_dpi_scale(self.hwnd),
+            light_theme,
+        );
+        self.show_panel(
+            bitmap_list,
+            layout.rect,
+            layout.border_size,
+            corner_radius,
+            bg_color,
+        );
+    }
+
+    /// Shows the bitmap inside a rounded panel, taking the ownership of the bitmap.
+    fn show_panel(
+        &mut self,
+        bitmap_content: HBITMAP,
+        rect: RECT,
+        border_size: i32,
+        corner_radius: i32,
+        bg_color: u32,
+    ) {
         let hwnd = self.hwnd;
         let hdc_screen = self.hdc_screen;
-
-        let (fg_color, bg_color) = theme_color(is_light_theme());
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
 
         unsafe {
             let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
@@ -145,23 +216,9 @@ impl GdiAAPainter {
                 );
             }
 
-            let icons_width = item_size * state.apps.len() as i32;
-            let icons_height = item_size;
-            let bitmap_icons = draw_icons(
-                state,
-                hdc_screen,
-                icon_size,
-                icon_border,
-                icons_width,
-                icons_height,
-                corner_radius,
-                fg_color,
-                bg_color,
-            );
-
             let mut bitmap = GpBitmap::default();
             let mut bitmap_ptr: *mut GpBitmap = &mut bitmap as _;
-            GdipCreateBitmapFromHBITMAP(bitmap_icons, HPALETTE::default(), &mut bitmap_ptr as _);
+            GdipCreateBitmapFromHBITMAP(bitmap_content, HPALETTE::default(), &mut bitmap_ptr as _);
 
             let image_ptr: *mut GpImage = bitmap_ptr as *mut GpImage;
             GdipDrawImageRect(
@@ -169,8 +226,8 @@ impl GdiAAPainter {
                 image_ptr,
                 border_size as f32,
                 border_size as f32,
-                icons_width as f32,
-                icons_height as f32,
+                (width - border_size * 2) as f32,
+                (height - border_size * 2) as f32,
             );
 
             let blend = BLENDFUNCTION {
@@ -182,7 +239,10 @@ impl GdiAAPainter {
             let _ = UpdateLayeredWindow(
                 hwnd,
                 Some(hdc_screen),
-                Some(&POINT { x, y }),
+                Some(&POINT {
+                    x: rect.left,
+                    y: rect.top,
+                }),
                 Some(&SIZE {
                     cx: width,
                     cy: height,
@@ -199,7 +259,7 @@ impl GdiAAPainter {
             GdipDeletePen(bg_pen_ptr);
             GdipDeleteGraphics(graphics_ptr);
 
-            let _ = DeleteObject(bitmap_icons.into());
+            let _ = DeleteObject(bitmap_content.into());
             let _ = DeleteObject(bitmap_mem.into());
             let _ = DeleteDC(hdc_mem);
         }
@@ -214,19 +274,29 @@ impl GdiAAPainter {
         self.show = true;
     }
 
-    pub fn unpaint(&mut self, _state: SwitchAppsState) {
+    pub fn unpaint(&mut self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.show = false;
     }
 
+    pub fn find_clicked_window_index(&self, state: &WindowListState) -> Option<usize> {
+        self.window_list_layout(state).find_item(get_cursor_pos())
+    }
+
+    fn window_list_layout(&self, state: &WindowListState) -> WindowListLayout {
+        WindowListLayout::new(
+            get_moinitor_rect(),
+            get_dpi_scale(self.hwnd),
+            self.icon_size,
+            state.windows.len(),
+            state.index,
+        )
+    }
+
     pub fn find_clicked_app_index(&self, state: &SwitchAppsState) -> Option<usize> {
-        let cursor_pos = unsafe {
-            let mut pos = POINT::default();
-            let _ = GetCursorPos(&mut pos);
-            pos
-        };
+        let cursor_pos = get_cursor_pos();
 
         let dpi_scale = get_dpi_scale(self.hwnd);
         let icon_size_max = (self.icon_size as f64 * dpi_scale) as i32;
@@ -426,6 +496,160 @@ fn draw_icons(
     }
 }
 
+fn draw_window_list(
+    state: &WindowListState,
+    hdc_screen: HDC,
+    layout: &WindowListLayout,
+    corner_radius: i32,
+    dpi_scale: f64,
+    light_theme: bool,
+) -> HBITMAP {
+    let width = layout.rect.right - layout.rect.left - layout.border_size * 2;
+    let height = layout.item_height;
+    let font_size = (LIST_FONT_SIZE_BASE as f64 * dpi_scale) as i32;
+    let (fg_color, bg_color) = theme_color(light_theme);
+    let text_color = if light_theme {
+        TEXT_LIGHT_COLOR
+    } else {
+        TEXT_DARK_COLOR
+    };
+
+    unsafe {
+        let hdc = CreateCompatibleDC(Some(hdc_screen));
+        let bitmap = CreateCompatibleBitmap(hdc_screen, width, height);
+        let old_bitmap = SelectObject(hdc, bitmap.into());
+        let font = CreateFontW(
+            -font_size,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as _,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(hdc, font.into());
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(text_color));
+
+        let fg_brush = CreateSolidBrush(COLORREF(fg_color));
+        let bg_brush = CreateSolidBrush(COLORREF(bg_color));
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        FillRect(hdc, &rect, bg_brush);
+
+        let items = state.windows.iter().enumerate();
+        for (column, (i, (_, title))) in items
+            .skip(layout.first_item)
+            .take(layout.num_items)
+            .enumerate()
+        {
+            let left = layout.item_width * column as i32;
+            let right = left + layout.item_width;
+            let mut item_color = bg_color;
+            // draw the box for selected window
+            if i == state.index {
+                let rgn = CreateRoundRectRgn(
+                    left,
+                    0,
+                    right + 1,
+                    height + 1,
+                    corner_radius,
+                    corner_radius,
+                );
+                let _ = FillRgn(hdc, rgn, fg_brush);
+                let _ = DeleteObject(rgn.into());
+                item_color = fg_color;
+            }
+            draw_scaled_icon(
+                hdc,
+                state.icon,
+                left + (layout.item_width - layout.icon_size) / 2,
+                layout.padding,
+                layout.icon_size,
+                item_color,
+            );
+            let mut text_rect = RECT {
+                left: left + layout.padding,
+                top: layout.icon_size + layout.padding * 2,
+                right: right - layout.padding,
+                bottom: height - layout.padding,
+            };
+            let mut text = to_wstring(title);
+            text.pop();
+            DrawTextW(
+                hdc,
+                &mut text,
+                &mut text_rect,
+                DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+
+        SelectObject(hdc, old_font);
+        SelectObject(hdc, old_bitmap);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteObject(fg_brush.into());
+        let _ = DeleteObject(bg_brush.into());
+        let _ = DeleteDC(hdc);
+
+        bitmap
+    }
+}
+
+/// Draws the icon supersampled, as `DrawIconEx` alone gives jagged small icons.
+unsafe fn draw_scaled_icon(hdc: HDC, icon: HICON, x: i32, y: i32, size: i32, bg_color: u32) {
+    let scaled_size = size * get_scale_factor(size);
+    let hdc_scaled = CreateCompatibleDC(Some(hdc));
+    let bitmap_scaled = CreateCompatibleBitmap(hdc, scaled_size, scaled_size);
+    let old_bitmap = SelectObject(hdc_scaled, bitmap_scaled.into());
+    let brush = CreateSolidBrush(COLORREF(bg_color));
+    let _ = DrawIconEx(
+        hdc_scaled,
+        0,
+        0,
+        icon,
+        scaled_size,
+        scaled_size,
+        0,
+        Some(brush),
+        DI_NORMAL,
+    );
+    SetStretchBltMode(hdc, HALFTONE);
+    let _ = StretchBlt(
+        hdc,
+        x,
+        y,
+        size,
+        size,
+        Some(hdc_scaled),
+        0,
+        0,
+        scaled_size,
+        scaled_size,
+        SRCCOPY,
+    );
+    SelectObject(hdc_scaled, old_bitmap);
+    let _ = DeleteObject(brush.into());
+    let _ = DeleteObject(bitmap_scaled.into());
+    let _ = DeleteDC(hdc_scaled);
+}
+
+fn get_cursor_pos() -> POINT {
+    let mut pos = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pos) };
+    pos
+}
+
 /// Large icons need less supersampling, which keeps the painting time steady.
 fn get_scale_factor(icon_size: i32) -> i32 {
     (SCALED_ICON_SIZE_MAX / icon_size.max(1)).clamp(2, SCALE_FACTOR)
@@ -474,5 +698,171 @@ impl Coordinate {
             icon_size,
             item_size,
         }
+    }
+}
+
+struct WindowListLayout {
+    rect: RECT,
+    border_size: i32,
+    padding: i32,
+    icon_size: i32,
+    item_width: i32,
+    item_height: i32,
+    /// Index of the first visible window.
+    first_item: usize,
+    /// Number of visible windows.
+    num_items: usize,
+}
+
+impl WindowListLayout {
+    fn new(
+        monitor_rect: RECT,
+        dpi_scale: f64,
+        icon_size: i32,
+        num_windows: usize,
+        index: usize,
+    ) -> Self {
+        let scale = |value: i32| (value as f64 * dpi_scale) as i32;
+        let monitor_width = monitor_rect.right - monitor_rect.left;
+        let monitor_height = monitor_rect.bottom - monitor_rect.top;
+        let border_size = scale(WINDOW_BORDER_SIZE_BASE);
+        let padding = scale(LIST_PADDING_BASE);
+        let text_height = scale(LIST_TEXT_HEIGHT_BASE);
+
+        let max_width = monitor_width - border_size * 2;
+        let max_icon_height = monitor_height - border_size * 2 - padding * 3 - text_height;
+        let icon_size = scale(icon_size)
+            .min(max_width - padding * 2)
+            .min(max_icon_height)
+            .max(1);
+        let item_width = scale(LIST_ITEM_WIDTH_BASE)
+            .max(icon_size + padding * 2)
+            .min(max_width);
+        let item_height = icon_size + padding * 3 + text_height;
+
+        let max_items = (max_width / item_width).max(1) as usize;
+        let num_items = num_windows.min(max_items);
+        // Keep the selected window in the middle when the list has to scroll.
+        let first_item = index
+            .saturating_sub(num_items / 2)
+            .min(num_windows - num_items);
+
+        let width = item_width * num_items as i32 + border_size * 2;
+        let height = item_height + border_size * 2;
+        let left = monitor_rect.left + (monitor_width - width) / 2;
+        let top = monitor_rect.top + (monitor_height - height) / 2;
+
+        Self {
+            rect: RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            border_size,
+            padding,
+            icon_size,
+            item_width,
+            item_height,
+            first_item,
+            num_items,
+        }
+    }
+
+    fn find_item(&self, pos: POINT) -> Option<usize> {
+        let x = pos.x - self.rect.left - self.border_size;
+        let y = pos.y - self.rect.top - self.border_size;
+        if x < 0 || y < 0 || y >= self.item_height {
+            return None;
+        }
+        let column = (x / self.item_width) as usize;
+        (column < self.num_items).then_some(self.first_item + column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MONITOR: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    #[test]
+    fn test_scale_factor() {
+        assert_eq!(get_scale_factor(16), SCALE_FACTOR);
+        assert_eq!(get_scale_factor(64), SCALE_FACTOR);
+        assert_eq!(get_scale_factor(128), 3);
+        assert_eq!(get_scale_factor(512), 2);
+        assert_eq!(get_scale_factor(0), SCALE_FACTOR);
+    }
+
+    #[test]
+    fn test_window_list_layout_fits_monitor() {
+        for monitor_rect in [
+            MONITOR,
+            RECT {
+                left: -1080,
+                top: -400,
+                right: 0,
+                bottom: 1520,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+        ] {
+            for dpi_scale in [1.0, 1.5, 3.0] {
+                for icon_size in [16, 64, 256] {
+                    for num_windows in [1, 2, 9, 200] {
+                        let layout = WindowListLayout::new(
+                            monitor_rect,
+                            dpi_scale,
+                            icon_size,
+                            num_windows,
+                            0,
+                        );
+                        assert!(layout.rect.left >= monitor_rect.left);
+                        assert!(layout.rect.right <= monitor_rect.right);
+                        assert!(layout.rect.top >= monitor_rect.top);
+                        assert!(layout.rect.bottom <= monitor_rect.bottom);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_window_list_layout_shows_selected_window() {
+        for num_windows in [1, 2, 9, 10, 200] {
+            for index in 0..num_windows {
+                let layout = WindowListLayout::new(MONITOR, 1.0, 64, num_windows, index);
+                assert!(layout.first_item <= index);
+                assert!(index < layout.first_item + layout.num_items);
+                assert!(layout.first_item + layout.num_items <= num_windows);
+            }
+        }
+    }
+
+    #[test]
+    fn test_window_list_layout_find_item() {
+        let layout = WindowListLayout::new(MONITOR, 1.0, 64, 200, 100);
+        let x = layout.rect.left + layout.border_size;
+        let y = layout.rect.top + layout.border_size;
+        let find = |x, y| layout.find_item(POINT { x, y });
+        assert_eq!(find(x, y), Some(layout.first_item));
+        assert_eq!(
+            find(x + layout.item_width * 2, y),
+            Some(layout.first_item + 2)
+        );
+        assert_eq!(find(x - 1, y), None);
+        assert_eq!(find(x, y - 1), None);
+        assert_eq!(find(layout.rect.right, y), None);
+        assert_eq!(find(x, layout.rect.bottom), None);
     }
 }

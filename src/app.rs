@@ -34,6 +34,7 @@ pub const WM_USER_SWITCH_APPS_DONE: u32 = 6011;
 pub const WM_USER_SWITCH_APPS_CANCEL: u32 = 6012;
 pub const WM_USER_SWITCH_WINDOWS: u32 = 6020;
 pub const WM_USER_SWITCH_WINDOWS_DONE: u32 = 6021;
+pub const WM_USER_SWITCH_WINDOWS_CANCEL: u32 = 6022;
 pub const IDM_EXIT: u32 = 1;
 pub const IDM_STARTUP: u32 = 2;
 pub const IDM_CONFIGURE: u32 = 3;
@@ -46,6 +47,8 @@ pub fn start(config: &Config) -> Result<()> {
 /// Listen to this message to recreate the tray icon since the taskbar has been recreated.
 static mut WM_TASKBARCREATED: u32 = 0;
 
+pub static mut IS_WINDOW_LIST_SHOWN: bool = false;
+
 pub struct App {
     hwnd: HWND,
     is_admin: bool,
@@ -53,6 +56,7 @@ pub struct App {
     startup: Startup,
     config: Config,
     switch_windows_state: SwitchWindowsState,
+    window_list_state: Option<WindowListState>,
     switch_apps_state: Option<SwitchAppsState>,
     cached_icons: HashMap<String, HICON>,
     painter: GdiAAPainter,
@@ -86,6 +90,7 @@ impl App {
                 cache: None,
                 modifier_released: true,
             },
+            window_list_state: None,
             switch_apps_state: None,
             cached_icons: Default::default(),
             painter,
@@ -222,6 +227,7 @@ impl App {
                 debug!("message WM_USER_SWITCH_APPS");
                 let app = get_app(hwnd)?;
                 let reverse = lparam.0 == 1;
+                app.cancel_window_list();
                 app.switch_apps(reverse)?;
                 if let Some(state) = &app.switch_apps_state {
                     app.painter.paint(state);
@@ -241,6 +247,10 @@ impl App {
                 debug!("message WM_USER_SWITCH_WINDOWS");
                 let app = get_app(hwnd)?;
                 let reverse = lparam.0 == 1;
+                if app.config.switch_windows_show_list {
+                    app.switch_window_list(reverse)?;
+                    return Ok(LRESULT(0));
+                }
                 let hwnd = app
                     .switch_apps_state
                     .as_ref()
@@ -253,6 +263,12 @@ impl App {
                 debug!("message WM_USER_SWITCH_WINDOWS_DONE");
                 let app = get_app(hwnd)?;
                 app.switch_windows_state.modifier_released = true;
+                app.do_switch_window();
+            }
+            WM_USER_SWITCH_WINDOWS_CANCEL => {
+                debug!("message WM_USER_SWITCH_WINDOWS_CANCEL");
+                let app = get_app(hwnd)?;
+                app.cancel_window_list();
             }
             WM_NCHITTEST => {
                 return Ok(LRESULT(HTCLIENT as _));
@@ -382,23 +398,63 @@ impl App {
         }
     }
 
+    /// Opens the window list, or moves the selection when it is already open.
+    ///
+    /// The windows belong to the app selected in the app switcher if there is one,
+    /// otherwise to the foreground app.
+    fn switch_window_list(&mut self, reverse: bool) -> Result<()> {
+        debug!(
+            "switch window list: reverse:{reverse}, state:{:?}",
+            self.window_list_state
+        );
+        if let Some(state) = self.window_list_state.as_mut() {
+            state.index = next_index(state.index, state.windows.len(), reverse);
+            self.painter.paint_window_list(state);
+            return Ok(());
+        }
+        let selected_app = self
+            .switch_apps_state
+            .as_ref()
+            .and_then(|state| state.apps.get(state.index).map(|(_, id)| *id));
+        let hwnd = selected_app.unwrap_or_else(get_foreground_window);
+        let app_windows = list_windows(
+            self.config.switch_windows_ignore_minimal,
+            self.config.switch_windows_only_current_desktop(),
+            self.is_admin,
+            self.config.switch_windows_merge_browser_profiles,
+        )?
+        .into_iter()
+        .find(|(_, v)| v.iter().any(|(id, _)| *id == hwnd));
+        let (module_path, windows) = match app_windows {
+            // An app picked in the app switcher still has to be activated,
+            // so its list is shown even if it only has one window.
+            Some((k, v)) if v.len() > 1 || selected_app.is_some() => (k, v),
+            _ => {
+                self.do_switch_app();
+                return Ok(());
+            }
+        };
+        let icon = self.get_cached_icon(&module_path, hwnd);
+        let index = next_index(0, windows.len(), reverse);
+        let state = WindowListState {
+            icon,
+            windows,
+            index,
+        };
+        self.switch_apps_state = None;
+        self.painter.paint_window_list(&state);
+        self.window_list_state = Some(state);
+        unsafe { IS_WINDOW_LIST_SHOWN = true };
+        Ok(())
+    }
+
     fn switch_apps(&mut self, reverse: bool) -> Result<()> {
         debug!(
             "switch apps: reverse:{reverse}, state:{:?}",
             self.switch_apps_state
         );
         if let Some(state) = self.switch_apps_state.as_mut() {
-            if reverse {
-                if state.index == 0 {
-                    state.index = state.apps.len() - 1;
-                } else {
-                    state.index -= 1;
-                }
-            } else if state.index == state.apps.len() - 1 {
-                state.index = 0;
-            } else {
-                state.index += 1;
-            };
+            state.index = next_index(state.index, state.apps.len(), reverse);
             debug!("switch apps: new index:{}", state.index);
             return Ok(());
         }
@@ -416,35 +472,27 @@ impl App {
             } else {
                 hwnds[0].0
             };
-            let module_hicon = self
-                .cached_icons
-                .entry(module_path.clone())
-                .or_insert_with(|| {
-                    get_app_icon(
-                        &self.config.switch_apps_override_icons,
-                        module_path,
-                        module_hwnd,
-                    )
-                });
-            apps.push((*module_hicon, module_hwnd));
+            apps.push((self.get_cached_icon(module_path, module_hwnd), module_hwnd));
         }
         let num_apps = apps.len() as i32;
         if num_apps == 0 {
             return Ok(());
         }
 
-        let index = if apps.len() == 1 {
-            0
-        } else if reverse {
-            apps.len() - 1
-        } else {
-            1
-        };
-
+        let index = next_index(0, apps.len(), reverse);
         let state = SwitchAppsState { apps, index };
         self.switch_apps_state = Some(state);
         debug!("switch apps, new state:{:?}", self.switch_apps_state);
         Ok(())
+    }
+
+    fn get_cached_icon(&mut self, module_path: &str, hwnd: HWND) -> HICON {
+        *self
+            .cached_icons
+            .entry(module_path.to_string())
+            .or_insert_with(|| {
+                get_app_icon(&self.config.switch_apps_override_icons, module_path, hwnd)
+            })
     }
 
     fn click(&mut self) {
@@ -453,6 +501,28 @@ impl App {
                 state.index = i;
                 self.do_switch_app();
             }
+        } else if let Some(state) = self.window_list_state.as_mut() {
+            if let Some(i) = self.painter.find_clicked_window_index(state) {
+                state.index = i;
+                self.do_switch_window();
+            }
+        }
+    }
+
+    fn do_switch_window(&mut self) {
+        if let Some(state) = self.window_list_state.take() {
+            if let Some((id, _)) = state.windows.get(state.index) {
+                set_foreground_window(*id);
+            }
+            self.painter.unpaint();
+            unsafe { IS_WINDOW_LIST_SHOWN = false };
+        }
+    }
+
+    fn cancel_window_list(&mut self) {
+        if self.window_list_state.take().is_some() {
+            self.painter.unpaint();
+            unsafe { IS_WINDOW_LIST_SHOWN = false };
         }
     }
 
@@ -461,13 +531,13 @@ impl App {
             if let Some((_, id)) = state.apps.get(state.index) {
                 set_foreground_window(*id);
             }
-            self.painter.unpaint(state);
+            self.painter.unpaint();
         }
     }
 
     fn cancel_switch_app(&mut self) {
-        if let Some(state) = self.switch_apps_state.take() {
-            self.painter.unpaint(state);
+        if self.switch_apps_state.take().is_some() {
+            self.painter.unpaint();
         }
     }
 }
@@ -491,6 +561,15 @@ fn get_app(hwnd: HWND) -> Result<&'static mut App> {
     }
 }
 
+/// Moves to the next or previous index, wrapping around at both ends.
+fn next_index(index: usize, len: usize, reverse: bool) -> usize {
+    if reverse {
+        (index + len - 1) % len
+    } else {
+        (index + 1) % len
+    }
+}
+
 #[derive(Debug)]
 struct SwitchWindowsState {
     cache: Option<(String, HWND, usize, Vec<isize>)>,
@@ -501,4 +580,26 @@ struct SwitchWindowsState {
 pub struct SwitchAppsState {
     pub apps: Vec<(HICON, HWND)>,
     pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct WindowListState {
+    pub icon: HICON,
+    pub windows: Vec<(HWND, String)>,
+    pub index: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_next_index() {
+        assert_eq!(next_index(0, 1, false), 0);
+        assert_eq!(next_index(0, 1, true), 0);
+        assert_eq!(next_index(0, 3, false), 1);
+        assert_eq!(next_index(2, 3, false), 0);
+        assert_eq!(next_index(0, 3, true), 2);
+        assert_eq!(next_index(2, 3, true), 1);
+    }
 }

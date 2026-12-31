@@ -24,6 +24,7 @@ pub struct Config {
     pub switch_windows_hotkey: Vec<Hotkey>,
     pub switch_windows_blacklist: HashSet<String>,
     pub switch_windows_ignore_minimal: bool,
+    pub switch_windows_show_list: bool,
     pub switch_windows_merge_browser_profiles: bool,
     switch_windows_only_current_desktop: Option<bool>,
     pub switch_apps_enable: bool,
@@ -48,6 +49,7 @@ impl Default for Config {
             .unwrap()],
             switch_windows_blacklist: Default::default(),
             switch_windows_ignore_minimal: false,
+            switch_windows_show_list: false,
             switch_windows_merge_browser_profiles: false,
             switch_windows_only_current_desktop: None,
             switch_apps_enable: false,
@@ -107,6 +109,9 @@ impl Config {
             }
             if let Some(v) = section.get("ignore_minimal").and_then(Config::to_bool) {
                 conf.switch_windows_ignore_minimal = v;
+            }
+            if let Some(v) = section.get("show_list").and_then(Config::to_bool) {
+                conf.switch_windows_show_list = v;
             }
             if let Some(v) = section
                 .get("merge_browser_profiles")
@@ -437,6 +442,20 @@ mod tests {
             .set("blacklist", "");
         let config = Config::load(&ini).unwrap();
         assert!(config.switch_windows_blacklist.is_empty());
+    }
+
+    #[test]
+    fn test_parse_show_list() {
+        let load = |value: &str| {
+            let mut ini = Ini::new();
+            ini.with_section(Some("switch-windows"))
+                .set("show_list", value);
+            Config::load(&ini).unwrap().switch_windows_show_list
+        };
+        assert!(!Config::default().switch_windows_show_list);
+        assert!(load("yes"));
+        assert!(!load("no"));
+        assert!(!load("maybe"));
     }
 
     #[test]

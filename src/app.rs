@@ -5,13 +5,14 @@ use crate::painter::GdiAAPainter;
 use crate::startup::Startup;
 use crate::trayicon::TrayIcon;
 use crate::utils::{
-    check_error, get_app_icon, get_foreground_window, get_window_user_data, is_iconic_window,
-    is_running_as_admin, list_windows, set_foreground_window, set_window_user_data,
+    check_error, get_app_icon, get_foreground_window, get_owner_window, get_window_user_data,
+    is_iconic_window, is_running_as_admin, list_windows, set_foreground_window,
+    set_window_user_data,
 };
 
 use anyhow::{anyhow, Result};
 use indexmap::IndexSet;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use windows::core::{w, PCWSTR};
 use windows::Win32::{
     Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
@@ -19,9 +20,10 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-        CW_USEDEFAULT, GWL_STYLE, HICON, HTCLIENT, IDC_ARROW, MSG, WINDOW_STYLE, WM_COMMAND,
-        WM_ERASEBKGND, WM_LBUTTONUP, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION,
+        RegisterShellHookWindow, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage,
+        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON, HSHELL_HIGHBIT, HSHELL_REDRAW,
+        HSHELL_WINDOWACTIVATED, HSHELL_WINDOWDESTROYED, HTCLIENT, IDC_ARROW, MSG, WINDOW_STYLE,
+        WM_COMMAND, WM_ERASEBKGND, WM_LBUTTONUP, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION,
         WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
@@ -46,6 +48,11 @@ pub fn start(config: &Config) -> Result<()> {
 /// Listen to this message to recreate the tray icon since the taskbar has been recreated.
 static mut WM_TASKBARCREATED: u32 = 0;
 
+/// Listen to this message to know the windows that flash their taskbar button.
+static mut WM_SHELLHOOK: u32 = 0;
+const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
+const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
+
 pub struct App {
     hwnd: HWND,
     is_admin: bool,
@@ -54,6 +61,7 @@ pub struct App {
     config: Config,
     switch_windows_state: SwitchWindowsState,
     switch_apps_state: Option<SwitchAppsState>,
+    attention_hwnds: HashSet<isize>,
     cached_icons: HashMap<String, HICON>,
     painter: GdiAAPainter,
 }
@@ -87,11 +95,15 @@ impl App {
                 modifier_released: true,
             },
             switch_apps_state: None,
+            attention_hwnds: Default::default(),
             cached_icons: Default::default(),
             painter,
         };
 
         app.set_trayicon();
+        if !unsafe { RegisterShellHookWindow(hwnd) }.as_bool() {
+            error!("Failed to watch the windows that need attention");
+        }
 
         let app_ptr = Box::into_raw(Box::new(app)) as _;
         check_error(|| set_window_user_data(hwnd, app_ptr))
@@ -120,7 +132,10 @@ impl App {
     }
 
     fn create_window() -> Result<HWND> {
-        unsafe { WM_TASKBARCREATED = RegisterWindowMessageW(w!("TaskbarCreated")) };
+        unsafe {
+            WM_TASKBARCREATED = RegisterWindowMessageW(w!("TaskbarCreated"));
+            WM_SHELLHOOK = RegisterWindowMessageW(w!("SHELLHOOK"));
+        };
 
         let hinstance = unsafe { GetModuleHandleW(None) }
             .map_err(|err| anyhow!("Failed to get current module handle, {err}"))?;
@@ -244,7 +259,7 @@ impl App {
                 let hwnd = app
                     .switch_apps_state
                     .as_ref()
-                    .and_then(|state| state.apps.get(state.index).map(|(_, id)| *id))
+                    .and_then(|state| state.apps.get(state.index).map(|app| app.hwnd))
                     .unwrap_or_else(get_foreground_window);
                 app.switch_windows(hwnd, reverse)?;
                 app.cancel_switch_app();
@@ -288,6 +303,10 @@ impl App {
             }
             WM_ERASEBKGND => {
                 return Ok(LRESULT(0));
+            }
+            _ if unsafe { msg == WM_SHELLHOOK } => {
+                let app = get_app(hwnd)?;
+                app.update_attention(wparam.0 as u32, HWND(lparam.0 as _));
             }
             _ if msg == WM_USER_REGISTER_TRAYICON || unsafe { msg == WM_TASKBARCREATED } => {
                 let app = get_app(hwnd)?;
@@ -426,7 +445,12 @@ impl App {
                         module_hwnd,
                     )
                 });
-            apps.push((*module_hicon, module_hwnd));
+            let icon = *module_hicon;
+            apps.push(SwitchAppsItem {
+                icon,
+                hwnd: module_hwnd,
+                needs_attention: hwnds.iter().any(|(hwnd, _)| self.needs_attention(*hwnd)),
+            });
         }
         let num_apps = apps.len() as i32;
         if num_apps == 0 {
@@ -447,6 +471,29 @@ impl App {
         Ok(())
     }
 
+    fn update_attention(&mut self, event: u32, hwnd: HWND) {
+        match event {
+            // The last flash may come after the window is activated.
+            HSHELL_FLASH if hwnd != get_foreground_window() => {
+                self.attention_hwnds.insert(hwnd.0 as isize);
+            }
+            HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED => {
+                self.attention_hwnds.remove(&(hwnd.0 as isize));
+                self.attention_hwnds
+                    .remove(&(get_owner_window(hwnd).0 as isize));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the window, or the window it is a dialog of, asks for attention.
+    fn needs_attention(&self, hwnd: HWND) -> bool {
+        hwnd != get_foreground_window()
+            && [hwnd, get_owner_window(hwnd)]
+                .iter()
+                .any(|v| self.attention_hwnds.contains(&(v.0 as isize)))
+    }
+
     fn click(&mut self) {
         if let Some(state) = self.switch_apps_state.as_mut() {
             if let Some(i) = self.painter.find_clicked_app_index(state) {
@@ -458,8 +505,8 @@ impl App {
 
     fn do_switch_app(&mut self) {
         if let Some(state) = self.switch_apps_state.take() {
-            if let Some((_, id)) = state.apps.get(state.index) {
-                set_foreground_window(*id);
+            if let Some(app) = state.apps.get(state.index) {
+                set_foreground_window(app.hwnd);
             }
             self.painter.unpaint(state);
         }
@@ -499,6 +546,13 @@ struct SwitchWindowsState {
 
 #[derive(Debug)]
 pub struct SwitchAppsState {
-    pub apps: Vec<(HICON, HWND)>,
+    pub apps: Vec<SwitchAppsItem>,
     pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct SwitchAppsItem {
+    pub icon: HICON,
+    pub hwnd: HWND,
+    pub needs_attention: bool,
 }

@@ -6,10 +6,10 @@ use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
     Graphics::{
         Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, CreateRoundRectRgn, CreateSolidBrush,
-            DeleteDC, DeleteObject, FillRect, FillRgn, GetDC, ReleaseDC, SelectObject,
-            SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HALFTONE,
-            HBITMAP, HDC, HPALETTE, SRCCOPY,
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateEllipticRgn, CreateRoundRectRgn,
+            CreateSolidBrush, DeleteDC, DeleteObject, FillRect, FillRgn, GetDC, ReleaseDC,
+            SelectObject, SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+            HALFTONE, HBITMAP, HDC, HPALETTE, SRCCOPY,
         },
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP,
@@ -40,6 +40,7 @@ pub const ICON_SIZE_BASE: i32 = 64;
 pub const WINDOW_BORDER_SIZE_BASE: i32 = 10;
 pub const ICON_BORDER_SIZE_BASE: i32 = 4;
 pub const SCALE_FACTOR: i32 = 6;
+pub const ATTENTION_COLOR: COLORREF = COLORREF(0x4d55ff); // 0x00bbggrr
 
 // GDI Antialiasing Painter
 pub struct GdiAAPainter {
@@ -355,6 +356,7 @@ fn draw_icons(
 
         let fg_brush = CreateSolidBrush(COLORREF(fg_color));
         let bg_brush = CreateSolidBrush(COLORREF(bg_color));
+        let attention_brush = CreateSolidBrush(ATTENTION_COLOR);
 
         let rect = RECT {
             left: 0,
@@ -365,7 +367,7 @@ fn draw_icons(
 
         FillRect(hdc_scaled, &rect, bg_brush);
 
-        for (i, (icon, _)) in state.apps.iter().enumerate() {
+        for (i, app) in state.apps.iter().enumerate() {
             // draw the box for selected icon
             if i == state.index {
                 let left = scaled_icon_outer_size * (i as i32);
@@ -389,13 +391,29 @@ fn draw_icons(
                 hdc_scaled,
                 cx,
                 scaled_border_size,
-                *icon,
+                app.icon,
                 scaled_icon_inner_size,
                 scaled_icon_inner_size,
                 0,
                 None,
                 DI_NORMAL,
             );
+
+            // draw a dot with an outline in the corner of the icon
+            if app.needs_attention {
+                let size = scaled_icon_inner_size / 4;
+                let outline = size / 6;
+                for (brush, inset) in [(bg_brush, 0), (attention_brush, outline)] {
+                    let rgn = CreateEllipticRgn(
+                        cx + inset,
+                        scaled_border_size + inset,
+                        cx + size - inset,
+                        scaled_border_size + size - inset,
+                    );
+                    let _ = FillRgn(hdc_scaled, rgn, brush);
+                    let _ = DeleteObject(rgn.into());
+                }
+            }
         }
 
         SetStretchBltMode(hdc_tmp, HALFTONE);
@@ -415,6 +433,7 @@ fn draw_icons(
 
         let _ = DeleteObject(fg_brush.into());
         let _ = DeleteObject(bg_brush.into());
+        let _ = DeleteObject(attention_brush.into());
         let _ = DeleteObject(bitmap_scaled.into());
         let _ = DeleteDC(hdc_scaled);
         let _ = DeleteDC(hdc_tmp);

@@ -15,7 +15,10 @@ use windows::Win32::{
     },
     Storage::{
         EnhancedStorage::PKEY_AppUserModel_ID,
-        Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
+        Packaging::Appx::{
+            GetApplicationUserModelId, GetPackagePathByFullName, GetPackagesByPackageFamily,
+            APPLICATION_USER_MODEL_ID_MAX_LENGTH,
+        },
     },
     System::{
         LibraryLoader::GetModuleFileNameW,
@@ -183,10 +186,30 @@ fn is_edge_browser(module_path: &str) -> bool {
     lower.ends_with("msedge.exe")
 }
 
-fn get_aumid(hwnd: HWND) -> Option<String> {
+pub fn get_aumid(hwnd: HWND) -> Option<String> {
     let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd).ok()? };
     let propvar = unsafe { store.GetValue(&PKEY_AppUserModel_ID).ok()? };
     Some(propvar.to_string())
+}
+
+/// Gets the id of a packaged app, which its windows do not always carry.
+pub fn get_process_aumid(hwnd: HWND) -> Option<String> {
+    let pid = get_window_pid(hwnd);
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = HandleWrapper::new(handle);
+    let mut len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+    let mut aumid = vec![0u16; len as usize];
+    let ret = unsafe {
+        GetApplicationUserModelId(
+            handle.get_handle(),
+            &mut len,
+            Some(PWSTR(aumid.as_mut_ptr())),
+        )
+    };
+    if ret != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&aumid[..len as usize - 1]))
 }
 
 fn get_edge_aumid_info(hwnd: HWND) -> (Option<String>, Option<String>) {

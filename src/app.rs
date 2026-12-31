@@ -5,8 +5,9 @@ use crate::painter::{get_cursor_pos, GdiAAPainter};
 use crate::startup::Startup;
 use crate::trayicon::TrayIcon;
 use crate::utils::{
-    check_error, get_app_icon, get_foreground_window, get_window_user_data, is_iconic_window,
-    is_running_as_admin, list_windows, set_foreground_window, set_window_user_data,
+    check_error, get_app_icon, get_app_name, get_foreground_window, get_window_user_data,
+    is_iconic_window, is_running_as_admin, list_windows, set_foreground_window,
+    set_window_user_data,
 };
 
 use anyhow::{anyhow, Result};
@@ -60,6 +61,7 @@ pub struct App {
     switch_apps_state: Option<SwitchAppsState>,
     cursor_pos: POINT,
     cached_icons: HashMap<String, HICON>,
+    cached_names: HashMap<String, String>,
     painter: GdiAAPainter,
 }
 
@@ -95,6 +97,7 @@ impl App {
             switch_apps_state: None,
             cursor_pos: Default::default(),
             cached_icons: Default::default(),
+            cached_names: Default::default(),
             painter,
         };
 
@@ -232,9 +235,7 @@ impl App {
                 app.cursor_pos = get_cursor_pos();
                 app.cancel_window_list();
                 app.switch_apps(reverse)?;
-                if let Some(state) = &app.switch_apps_state {
-                    app.painter.paint(state);
-                }
+                app.paint_apps();
             }
             WM_USER_SWITCH_APPS_DONE => {
                 debug!("message WM_USER_SWITCH_APPS_DONE");
@@ -258,7 +259,7 @@ impl App {
                 let hwnd = app
                     .switch_apps_state
                     .as_ref()
-                    .and_then(|state| state.apps.get(state.index).map(|(_, id)| *id))
+                    .and_then(|state| state.apps.get(state.index).map(|(_, id, _)| *id))
                     .unwrap_or_else(get_foreground_window);
                 app.switch_windows(hwnd, reverse)?;
                 app.cancel_switch_app();
@@ -424,7 +425,7 @@ impl App {
         let selected_app = self
             .switch_apps_state
             .as_ref()
-            .and_then(|state| state.apps.get(state.index).map(|(_, id)| *id));
+            .and_then(|state| state.apps.get(state.index).map(|(_, id, _)| *id));
         let hwnd = selected_app.unwrap_or_else(get_foreground_window);
         let app_windows = list_windows(
             self.config.switch_windows_ignore_minimal,
@@ -482,7 +483,8 @@ impl App {
             } else {
                 hwnds[0].0
             };
-            apps.push((self.get_cached_icon(module_path, module_hwnd), module_hwnd));
+            let icon = self.get_cached_icon(module_path, module_hwnd);
+            apps.push((icon, module_hwnd, module_path.clone()));
         }
         let num_apps = apps.len() as i32;
         if num_apps == 0 {
@@ -505,6 +507,18 @@ impl App {
             })
     }
 
+    fn paint_apps(&mut self) {
+        if let Some(state) = self.switch_apps_state.as_ref() {
+            if let Some((_, hwnd, module_path)) = state.apps.get(state.index) {
+                let name = self
+                    .cached_names
+                    .entry(module_path.clone())
+                    .or_insert_with(|| get_app_name(module_path, *hwnd));
+                self.painter.paint(state, name);
+            }
+        }
+    }
+
     fn hover(&mut self) {
         let cursor_pos = get_cursor_pos();
         // The message is also sent when the panel shows up under a resting cursor.
@@ -516,7 +530,7 @@ impl App {
             match self.painter.find_hovered_app_index(state) {
                 Some(i) if i != state.index => {
                     state.index = i;
-                    self.painter.paint(state);
+                    self.paint_apps();
                 }
                 _ => {}
             }
@@ -565,7 +579,7 @@ impl App {
 
     fn do_switch_app(&mut self) {
         if let Some(state) = self.switch_apps_state.take() {
-            if let Some((_, id)) = state.apps.get(state.index) {
+            if let Some((_, id, _)) = state.apps.get(state.index) {
                 set_foreground_window(*id);
             }
             self.painter.unpaint();
@@ -615,7 +629,8 @@ struct SwitchWindowsState {
 
 #[derive(Debug)]
 pub struct SwitchAppsState {
-    pub apps: Vec<(HICON, HWND)>,
+    /// Icon, window and module path of each app.
+    pub apps: Vec<(HICON, HWND, String)>,
     pub index: usize,
 }
 

@@ -2,14 +2,18 @@ use crate::app::SwitchAppsState;
 use crate::utils::{check_error, get_moinitor_rect, is_light_theme, is_win11};
 
 use anyhow::{Context, Result};
+use windows::core::w;
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
     Graphics::{
         Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, CreateRoundRectRgn, CreateSolidBrush,
-            DeleteDC, DeleteObject, FillRect, FillRgn, GetDC, ReleaseDC, SelectObject,
-            SetStretchBltMode, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HALFTONE,
-            HBITMAP, HDC, HPALETTE, SRCCOPY,
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
+            CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, FillRgn, GetDC,
+            GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetStretchBltMode,
+            SetTextColor, StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+            CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER, DT_NOPREFIX,
+            DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HALFTONE, HBITMAP, HDC, HPALETTE,
+            OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
         },
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP,
@@ -40,6 +44,8 @@ pub const ICON_SIZE_BASE: i32 = 64;
 pub const WINDOW_BORDER_SIZE_BASE: i32 = 10;
 pub const ICON_BORDER_SIZE_BASE: i32 = 4;
 pub const SCALE_FACTOR: i32 = 6;
+pub const BADGE_COLOR: COLORREF = COLORREF(0xe7e1dd); // 0x00bbggrr
+pub const BADGE_TEXT_COLOR: COLORREF = COLORREF(0x2b2826);
 
 // GDI Antialiasing Painter
 pub struct GdiAAPainter {
@@ -365,7 +371,7 @@ fn draw_icons(
 
         FillRect(hdc_scaled, &rect, bg_brush);
 
-        for (i, (icon, _)) in state.apps.iter().enumerate() {
+        for (i, app) in state.apps.iter().enumerate() {
             // draw the box for selected icon
             if i == state.index {
                 let left = scaled_icon_outer_size * (i as i32);
@@ -389,13 +395,23 @@ fn draw_icons(
                 hdc_scaled,
                 cx,
                 scaled_border_size,
-                *icon,
+                app.icon,
                 scaled_icon_inner_size,
                 scaled_icon_inner_size,
                 0,
                 None,
                 DI_NORMAL,
             );
+
+            if app.num_windows > 1 {
+                draw_window_count(
+                    hdc_scaled,
+                    app.num_windows,
+                    cx + scaled_icon_inner_size,
+                    scaled_border_size,
+                    scaled_icon_inner_size * 5 / 16,
+                );
+            }
         }
 
         SetStretchBltMode(hdc_tmp, HALFTONE);
@@ -420,6 +436,58 @@ fn draw_icons(
         let _ = DeleteDC(hdc_tmp);
 
         bitmap_tmp
+    }
+}
+
+/// Draws the number of windows in the top right corner of the icon.
+unsafe fn draw_window_count(hdc: HDC, num_windows: usize, right: i32, top: i32, height: i32) {
+    unsafe {
+        let font = CreateFontW(
+            -height * 2 / 3,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as _,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            DEFAULT_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(hdc, font.into());
+
+        let mut text: Vec<u16> = num_windows.to_string().encode_utf16().collect();
+        let mut text_size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &text, &mut text_size);
+        let width = height.max(text_size.cx + height / 2);
+        let mut rect = RECT {
+            left: right - width,
+            top,
+            right,
+            bottom: top + height,
+        };
+
+        let brush = CreateSolidBrush(BADGE_COLOR);
+        let rgn = CreateRoundRectRgn(rect.left, rect.top, right, rect.bottom, height, height);
+        let _ = FillRgn(hdc, rgn, brush);
+        let _ = DeleteObject(rgn.into());
+        let _ = DeleteObject(brush.into());
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, BADGE_TEXT_COLOR);
+        DrawTextW(
+            hdc,
+            &mut text,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(font.into());
     }
 }
 

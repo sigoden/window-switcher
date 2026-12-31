@@ -244,7 +244,7 @@ impl App {
                 let hwnd = app
                     .switch_apps_state
                     .as_ref()
-                    .and_then(|state| state.apps.get(state.index).map(|(_, id)| *id))
+                    .and_then(|state| state.apps.get(state.index).map(|app| app.hwnd))
                     .unwrap_or_else(get_foreground_window);
                 app.switch_windows(hwnd, reverse)?;
                 app.cancel_switch_app();
@@ -409,6 +409,23 @@ impl App {
             // Keep browser profiles as separate apps for app switching.
             false,
         )?;
+        // Count the windows that the switch-windows hotkey cycles through.
+        let switch_windows = if self.config.switch_apps_show_window_count {
+            list_windows(
+                self.config.switch_windows_ignore_minimal,
+                self.config.switch_windows_only_current_desktop(),
+                self.is_admin,
+                self.config.switch_windows_merge_browser_profiles,
+            )?
+        } else {
+            Default::default()
+        };
+        let count_windows = |hwnd: HWND| {
+            switch_windows
+                .values()
+                .find(|v| v.iter().any(|(id, _)| *id == hwnd))
+                .map_or(0, |v| v.len())
+        };
         let mut apps = vec![];
         for (module_path, hwnds) in windows.iter() {
             let module_hwnd = if is_iconic_window(hwnds[0].0) {
@@ -426,7 +443,11 @@ impl App {
                         module_hwnd,
                     )
                 });
-            apps.push((*module_hicon, module_hwnd));
+            apps.push(SwitchAppsItem {
+                icon: *module_hicon,
+                hwnd: module_hwnd,
+                num_windows: count_windows(module_hwnd),
+            });
         }
         let num_apps = apps.len() as i32;
         if num_apps == 0 {
@@ -458,8 +479,8 @@ impl App {
 
     fn do_switch_app(&mut self) {
         if let Some(state) = self.switch_apps_state.take() {
-            if let Some((_, id)) = state.apps.get(state.index) {
-                set_foreground_window(*id);
+            if let Some(app) = state.apps.get(state.index) {
+                set_foreground_window(app.hwnd);
             }
             self.painter.unpaint(state);
         }
@@ -499,6 +520,14 @@ struct SwitchWindowsState {
 
 #[derive(Debug)]
 pub struct SwitchAppsState {
-    pub apps: Vec<(HICON, HWND)>,
+    pub apps: Vec<SwitchAppsItem>,
     pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct SwitchAppsItem {
+    pub icon: HICON,
+    pub hwnd: HWND,
+    /// Number of windows, or 0 to not show it.
+    pub num_windows: usize,
 }

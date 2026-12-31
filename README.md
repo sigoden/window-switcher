@@ -53,6 +53,9 @@ blacklist =
 # Ignore minimal windows
 ignore_minimal = no
 
+# Show the number of windows on the icon of apps with more than one window
+show_window_count = no
+
 # Only switch within the current virtual desktops: yes/no/auto
 only_current_desktop = auto
 

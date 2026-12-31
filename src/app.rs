@@ -5,18 +5,22 @@ use crate::painter::{get_cursor_pos, GdiAAPainter};
 use crate::startup::Startup;
 use crate::trayicon::TrayIcon;
 use crate::utils::{
-    check_error, get_app_icon, get_app_name, get_foreground_window, get_window_user_data,
-    is_iconic_window, is_running_as_admin, list_windows, set_foreground_window,
-    set_window_user_data,
+    check_error, get_app_icon, get_app_name, get_exe_name, get_foreground_window,
+    get_window_user_data, is_iconic_window, is_running_as_admin, list_windows,
+    set_foreground_window, set_window_user_data,
 };
 
 use anyhow::{anyhow, Result};
 use indexmap::IndexSet;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::{
     Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
+        LibraryLoader::GetModuleHandleW,
+    },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
@@ -48,6 +52,10 @@ pub fn start(config: &Config) -> Result<()> {
 /// Listen to this message to recreate the tray icon since the taskbar has been recreated.
 static mut WM_TASKBARCREATED: u32 = 0;
 
+/// The keyboard waits while the app names are looked up,
+/// so the names left after this time are looked up the next time.
+const APP_NAME_LOOKUP_TIME: Duration = Duration::from_millis(100);
+
 pub static mut IS_WINDOW_LIST_SHOWN: bool = false;
 
 pub struct App {
@@ -57,8 +65,8 @@ pub struct App {
     startup: Startup,
     config: Config,
     switch_windows_state: SwitchWindowsState,
-    window_list_state: Option<WindowListState>,
-    switch_apps_state: Option<SwitchAppsState>,
+    window_list_state: Option<ListState>,
+    switch_apps_state: Option<ListState>,
     cursor_pos: POINT,
     cached_icons: HashMap<String, HICON>,
     cached_names: HashMap<String, String>,
@@ -67,6 +75,11 @@ pub struct App {
 
 impl App {
     pub fn start(config: &Config) -> Result<()> {
+        // The shell needs COM to look up the app names.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .map_err(|err| anyhow!("Failed to initialize COM, {err}"))?;
+
         let hwnd = Self::create_window()?;
         let painter = GdiAAPainter::new(hwnd, config.switch_apps_icon_size)?;
 
@@ -235,7 +248,9 @@ impl App {
                 app.cursor_pos = get_cursor_pos();
                 app.cancel_window_list();
                 app.switch_apps(reverse)?;
-                app.paint_apps();
+                if let Some(state) = &app.switch_apps_state {
+                    app.painter.paint(state);
+                }
             }
             WM_USER_SWITCH_APPS_DONE => {
                 debug!("message WM_USER_SWITCH_APPS_DONE");
@@ -259,7 +274,7 @@ impl App {
                 let hwnd = app
                     .switch_apps_state
                     .as_ref()
-                    .and_then(|state| state.apps.get(state.index).map(|(_, id, _)| *id))
+                    .and_then(ListState::selected_hwnd)
                     .unwrap_or_else(get_foreground_window);
                 app.switch_windows(hwnd, reverse)?;
                 app.cancel_switch_app();
@@ -417,15 +432,14 @@ impl App {
             self.window_list_state
         );
         if let Some(state) = self.window_list_state.as_mut() {
-            state.index = next_index(state.index, state.windows.len(), reverse);
-            state.scroll_index = state.index;
-            self.painter.paint_window_list(state);
+            state.select_next(reverse);
+            self.painter.paint(state);
             return Ok(());
         }
         let selected_app = self
             .switch_apps_state
             .as_ref()
-            .and_then(|state| state.apps.get(state.index).map(|(_, id, _)| *id));
+            .and_then(ListState::selected_hwnd);
         let hwnd = selected_app.unwrap_or_else(get_foreground_window);
         let app_windows = list_windows(
             self.config.switch_windows_ignore_minimal,
@@ -445,15 +459,13 @@ impl App {
             }
         };
         let icon = self.get_cached_icon(&module_path, hwnd);
-        let index = next_index(0, windows.len(), reverse);
-        let state = WindowListState {
-            icon,
-            windows,
-            index,
-            scroll_index: index,
-        };
+        let items = windows
+            .into_iter()
+            .map(|(hwnd, title)| ListItem { icon, hwnd, title })
+            .collect();
+        let state = ListState::new(items, reverse);
         self.switch_apps_state = None;
-        self.painter.paint_window_list(&state);
+        self.painter.paint(&state);
         self.window_list_state = Some(state);
         unsafe { IS_WINDOW_LIST_SHOWN = true };
         Ok(())
@@ -465,7 +477,7 @@ impl App {
             self.switch_apps_state
         );
         if let Some(state) = self.switch_apps_state.as_mut() {
-            state.index = next_index(state.index, state.apps.len(), reverse);
+            state.select_next(reverse);
             debug!("switch apps: new index:{}", state.index);
             return Ok(());
         }
@@ -477,23 +489,24 @@ impl App {
             false,
         )?;
         let mut apps = vec![];
+        let name_deadline = Instant::now() + APP_NAME_LOOKUP_TIME;
         for (module_path, hwnds) in windows.iter() {
             let module_hwnd = if is_iconic_window(hwnds[0].0) {
                 hwnds[hwnds.len() - 1].0
             } else {
                 hwnds[0].0
             };
-            let icon = self.get_cached_icon(module_path, module_hwnd);
-            apps.push((icon, module_hwnd, module_path.clone()));
+            apps.push(ListItem {
+                icon: self.get_cached_icon(module_path, module_hwnd),
+                hwnd: module_hwnd,
+                title: self.get_cached_name(module_path, module_hwnd, name_deadline),
+            });
         }
-        let num_apps = apps.len() as i32;
-        if num_apps == 0 {
+        if apps.is_empty() {
             return Ok(());
         }
 
-        let index = next_index(0, apps.len(), reverse);
-        let state = SwitchAppsState { apps, index };
-        self.switch_apps_state = Some(state);
+        self.switch_apps_state = Some(ListState::new(apps, reverse));
         debug!("switch apps, new state:{:?}", self.switch_apps_state);
         Ok(())
     }
@@ -507,16 +520,17 @@ impl App {
             })
     }
 
-    fn paint_apps(&mut self) {
-        if let Some(state) = self.switch_apps_state.as_ref() {
-            if let Some((_, hwnd, module_path)) = state.apps.get(state.index) {
-                let name = self
-                    .cached_names
-                    .entry(module_path.clone())
-                    .or_insert_with(|| get_app_name(module_path, *hwnd));
-                self.painter.paint(state, name);
-            }
+    fn get_cached_name(&mut self, module_path: &str, hwnd: HWND, deadline: Instant) -> String {
+        if let Some(name) = self.cached_names.get(module_path) {
+            return name.clone();
         }
+        if Instant::now() > deadline {
+            return get_exe_name(module_path);
+        }
+        let name = get_app_name(module_path, hwnd);
+        self.cached_names
+            .insert(module_path.to_string(), name.clone());
+        name
     }
 
     fn hover(&mut self) {
@@ -526,20 +540,16 @@ impl App {
             return;
         }
         self.cursor_pos = cursor_pos;
-        if let Some(state) = self.switch_apps_state.as_mut() {
-            match self.painter.find_hovered_app_index(state) {
-                Some(i) if i != state.index => {
-                    state.index = i;
-                    self.paint_apps();
-                }
-                _ => {}
-            }
-        } else if let Some(state) = self.window_list_state.as_mut() {
-            match self.painter.find_hovered_window_index(state) {
+        let state = self
+            .switch_apps_state
+            .as_mut()
+            .or(self.window_list_state.as_mut());
+        if let Some(state) = state {
+            match self.painter.find_hovered_index(state) {
                 // Keep the scroll position, or the list would move away from the cursor.
                 Some(i) if i != state.index => {
                     state.index = i;
-                    self.painter.paint_window_list(state);
+                    self.painter.paint(state);
                 }
                 _ => {}
             }
@@ -548,12 +558,12 @@ impl App {
 
     fn click(&mut self) {
         if let Some(state) = self.switch_apps_state.as_mut() {
-            if let Some(i) = self.painter.find_hovered_app_index(state) {
+            if let Some(i) = self.painter.find_hovered_index(state) {
                 state.index = i;
                 self.do_switch_app();
             }
         } else if let Some(state) = self.window_list_state.as_mut() {
-            if let Some(i) = self.painter.find_hovered_window_index(state) {
+            if let Some(i) = self.painter.find_hovered_index(state) {
                 state.index = i;
                 self.do_switch_window();
             }
@@ -562,8 +572,8 @@ impl App {
 
     fn do_switch_window(&mut self) {
         if let Some(state) = self.window_list_state.take() {
-            if let Some((id, _)) = state.windows.get(state.index) {
-                set_foreground_window(*id);
+            if let Some(hwnd) = state.selected_hwnd() {
+                set_foreground_window(hwnd);
             }
             self.painter.unpaint();
             unsafe { IS_WINDOW_LIST_SHOWN = false };
@@ -579,8 +589,8 @@ impl App {
 
     fn do_switch_app(&mut self) {
         if let Some(state) = self.switch_apps_state.take() {
-            if let Some((_, id, _)) = state.apps.get(state.index) {
-                set_foreground_window(*id);
+            if let Some(hwnd) = state.selected_hwnd() {
+                set_foreground_window(hwnd);
             }
             self.painter.unpaint();
         }
@@ -628,19 +638,39 @@ struct SwitchWindowsState {
 }
 
 #[derive(Debug)]
-pub struct SwitchAppsState {
-    /// Icon, window and module path of each app.
-    pub apps: Vec<(HICON, HWND, String)>,
-    pub index: usize,
+pub struct ListItem {
+    pub icon: HICON,
+    pub hwnd: HWND,
+    pub title: String,
 }
 
+/// The apps or the windows to choose from.
 #[derive(Debug)]
-pub struct WindowListState {
-    pub icon: HICON,
-    pub windows: Vec<(HWND, String)>,
+pub struct ListState {
+    pub items: Vec<ListItem>,
     pub index: usize,
-    /// Index of the window the list is scrolled to.
+    /// Index of the item the list is scrolled to.
     pub scroll_index: usize,
+}
+
+impl ListState {
+    fn new(items: Vec<ListItem>, reverse: bool) -> Self {
+        let index = next_index(0, items.len(), reverse);
+        Self {
+            items,
+            index,
+            scroll_index: index,
+        }
+    }
+
+    fn select_next(&mut self, reverse: bool) {
+        self.index = next_index(self.index, self.items.len(), reverse);
+        self.scroll_index = self.index;
+    }
+
+    fn selected_hwnd(&self) -> Option<HWND> {
+        self.items.get(self.index).map(|item| item.hwnd)
+    }
 }
 
 #[cfg(test)]

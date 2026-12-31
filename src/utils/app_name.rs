@@ -22,16 +22,22 @@ pub fn get_app_name(module_path: &str, hwnd: HWND) -> String {
     get_aumid(hwnd)
         .and_then(|aumid| get_start_menu_name(&aumid))
         .or_else(|| get_process_aumid(hwnd).and_then(|aumid| get_start_menu_name(&aumid)))
-        .or_else(|| get_file_description(base_path))
-        .unwrap_or_else(|| {
-            Path::new(base_path)
-                .file_stem()
-                .map(|v| v.to_string_lossy().to_string())
-                .unwrap_or_default()
-        })
+        .unwrap_or_else(|| get_exe_name(module_path))
+}
+
+/// Gets the name from the executable only, which is faster but less friendly.
+pub fn get_exe_name(module_path: &str) -> String {
+    let base_path = module_path.split("::").next().unwrap_or(module_path);
+    get_file_description(base_path).unwrap_or_else(|| {
+        Path::new(base_path)
+            .file_stem()
+            .map(|v| v.to_string_lossy().to_string())
+            .unwrap_or_default()
+    })
 }
 
 /// Gets the localized name that the start menu shows for the app.
+/// Requires COM to be initialized on the current thread.
 fn get_start_menu_name(aumid: &str) -> Option<String> {
     if aumid.is_empty() {
         return None;
@@ -96,6 +102,15 @@ unsafe fn query_version_value<'a>(data: &'a [u8], key: &str) -> Option<&'a [u16]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn test_get_start_menu_name() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+        assert!(get_start_menu_name(EXPLORER_AUMID).is_some());
+        assert_eq!(get_start_menu_name("Not.Exist.App"), None);
+        assert_eq!(get_start_menu_name(""), None);
+    }
 
     #[test]
     fn test_get_file_description() {

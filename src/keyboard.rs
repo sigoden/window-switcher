@@ -1,7 +1,8 @@
 use crate::{
     app::{
-        WM_USER_SWITCH_APPS, WM_USER_SWITCH_APPS_CANCEL, WM_USER_SWITCH_APPS_DONE,
-        WM_USER_SWITCH_WINDOWS, WM_USER_SWITCH_WINDOWS_DONE,
+        IS_WINDOW_LIST_SHOWN, WM_USER_SWITCH_APPS, WM_USER_SWITCH_APPS_CANCEL,
+        WM_USER_SWITCH_APPS_DONE, WM_USER_SWITCH_WINDOWS, WM_USER_SWITCH_WINDOWS_CANCEL,
+        WM_USER_SWITCH_WINDOWS_DONE,
     },
     config::{Hotkey, SWITCH_APPS_HOTKEY_ID, SWITCH_WINDOWS_HOTKEY_ID},
     foreground::IS_FOREGROUND_IN_BLACKLIST,
@@ -131,13 +132,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
                         PREVIOUS_KEYCODE = scan_code;
                         break;
                     };
-                } else if id == SWITCH_APPS_HOTKEY_ID {
+                } else if id == SWITCH_APPS_HOTKEY_ID || IS_WINDOW_LIST_SHOWN {
                     if scan_code == 0x01 {
                         // escape key
                         send_action_message = Some((id, 0, true));
                         PREVIOUS_KEYCODE = scan_code;
                         break;
-                    } else if [0x48, 0x4b, 0x4d, 0x50].contains(&scan_code) && IS_SWITCHING_APPS {
+                    } else if [0x48, 0x4b, 0x4d, 0x50].contains(&scan_code)
+                        && (IS_SWITCHING_APPS || IS_WINDOW_LIST_SHOWN)
+                    {
                         // arrow keys
                         let reverse = if scan_code == 0x48 || scan_code == 0x4b {
                             1
@@ -173,10 +176,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
             }
             return LRESULT(1);
         } else if id == SWITCH_WINDOWS_HOTKEY_ID {
-            send_message_timeout(WINDOW, WM_USER_SWITCH_WINDOWS, WPARAM(0), LPARAM(reverse));
-            IS_SWITCHING_APPS = false;
+            if is_cancel {
+                send_message_timeout(WINDOW, WM_USER_SWITCH_WINDOWS_CANCEL, WPARAM(0), LPARAM(0));
+            } else {
+                send_message_timeout(WINDOW, WM_USER_SWITCH_WINDOWS, WPARAM(0), LPARAM(reverse));
+                IS_SWITCHING_APPS = false;
+            }
             return LRESULT(1);
         }
+    } else if IS_WINDOW_LIST_SHOWN && scan_code == 0x0f && is_key_pressed() {
+        // tab key is not a hotkey, let the system switcher take over
+        send_message_timeout(WINDOW, WM_USER_SWITCH_WINDOWS_CANCEL, WPARAM(0), LPARAM(0));
     }
     CallNextHookEx(None, code, w_param, l_param)
 }

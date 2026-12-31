@@ -53,6 +53,9 @@ blacklist =
 # Ignore minimal windows
 ignore_minimal = no
 
+# Show the windows with their titles and switch when the modifier key is released
+show_list = no
+
 # Only switch within the current virtual desktops: yes/no/auto
 only_current_desktop = auto
 
@@ -70,6 +73,9 @@ hotkey = alt+tab
 
 # Ignore minimal windows
 ignore_minimal = no
+
+# Maximum size of the app icons, 16-256
+icon_size = 64
 
 # Only switch apps within the current virtual desktops: yes/no/auto
 only_current_desktop = auto

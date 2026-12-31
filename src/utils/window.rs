@@ -8,11 +8,17 @@ use windows::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, MAX_PATH, POINT, RECT},
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_SHELL},
-        Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        },
     },
     Storage::{
         EnhancedStorage::PKEY_AppUserModel_ID,
-        Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
+        Packaging::Appx::{
+            GetApplicationUserModelId, GetPackagePathByFullName, GetPackagesByPackageFamily,
+            APPLICATION_USER_MODEL_ID_MAX_LENGTH,
+        },
     },
     System::{
         LibraryLoader::GetModuleFileNameW,
@@ -22,13 +28,14 @@ use windows::Win32::{
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE},
+        Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE},
         Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
         WindowsAndMessaging::{
             EnumWindows, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-            GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA, GW_OWNER,
-            SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_ICONIC, WS_VISIBLE,
+            GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA,
+            GW_ENABLEDPOPUP, GW_OWNER, SW_RESTORE, WINDOWPLACEMENT, WS_CAPTION, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_ICONIC, WS_VISIBLE,
         },
     },
 };
@@ -80,19 +87,59 @@ pub fn is_small_window(hwnd: HWND) -> bool {
     width < 120 || height < 90
 }
 
+/// Whether the window never takes the focus, e.g. a performance overlay.
+fn is_overlay_window(hwnd: HWND) -> bool {
+    let exstyle = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    exstyle & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+}
+
+/// Whether the window has a title bar, unlike popups and docks.
+fn has_caption(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
+/// Gets the dialog that blocks the window until it is closed.
+fn get_blocking_dialog(hwnd: HWND) -> Option<HWND> {
+    if unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+        return None;
+    }
+    let dialog = unsafe { GetWindow(hwnd, GW_ENABLEDPOPUP) }.unwrap_or_default();
+    (!dialog.is_invalid() && dialog != hwnd && unsafe { IsWindowVisible(dialog) }.as_bool())
+        .then_some(dialog)
+}
+
+/// Whether the window covers its whole monitor, e.g. a fullscreen game.
+fn is_fullscreen_window(hwnd: HWND) -> bool {
+    let rect = get_monitor_info_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    let (width, height) = if is_iconic_window(hwnd) {
+        get_window_size(hwnd)
+    } else {
+        let mut window_rect = RECT::default();
+        let _ = unsafe { GetWindowRect(hwnd, &mut window_rect) };
+        (
+            window_rect.right - window_rect.left,
+            window_rect.bottom - window_rect.top,
+        )
+    };
+    width >= rect.right - rect.left && height >= rect.bottom - rect.top
+}
+
 pub fn get_moinitor_rect() -> RECT {
     unsafe {
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..MONITORINFO::default()
-        };
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
-
-        let hmonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(hmonitor, &mut mi);
-        mi.rcMonitor
+        get_monitor_info_rect(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
     }
+}
+
+fn get_monitor_info_rect(hmonitor: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    let _ = unsafe { GetMonitorInfoW(hmonitor, &mut mi) };
+    mi.rcMonitor
 }
 
 pub fn get_window_size(hwnd: HWND) -> (i32, i32) {
@@ -156,10 +203,30 @@ fn is_edge_browser(module_path: &str) -> bool {
     lower.ends_with("msedge.exe")
 }
 
-fn get_aumid(hwnd: HWND) -> Option<String> {
+pub fn get_aumid(hwnd: HWND) -> Option<String> {
     let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd).ok()? };
     let propvar = unsafe { store.GetValue(&PKEY_AppUserModel_ID).ok()? };
     Some(propvar.to_string())
+}
+
+/// Gets the id of a packaged app, which its windows do not always carry.
+pub fn get_process_aumid(hwnd: HWND) -> Option<String> {
+    let pid = get_window_pid(hwnd);
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = HandleWrapper::new(handle);
+    let mut len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+    let mut aumid = vec![0u16; len as usize];
+    let ret = unsafe {
+        GetApplicationUserModelId(
+            handle.get_handle(),
+            &mut len,
+            Some(PWSTR(aumid.as_mut_ptr())),
+        )
+    };
+    if ret != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&aumid[..len as usize - 1]))
 }
 
 fn get_edge_aumid_info(hwnd: HWND) -> (Option<String>, Option<String>) {
@@ -385,7 +452,7 @@ pub fn set_foreground_window(hwnd: HWND) {
 
         SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
 
-        let _ = SetForegroundWindow(hwnd);
+        let _ = SetForegroundWindow(get_blocking_dialog(hwnd).unwrap_or(hwnd));
     };
 }
 
@@ -445,22 +512,44 @@ pub fn list_windows(
     unsafe { EnumWindows(Some(enum_window), LPARAM(&mut hwnds as *mut _ as isize)) }
         .map_err(|e| anyhow!("Fail to get windows {}", e))?;
     let mut valid_hwnds = vec![];
+    let mut always_on_top_hwnds = vec![];
     let mut owner_hwnds = vec![];
     for hwnd in hwnds.iter().cloned() {
         let (is_visible, is_iconic, is_tool, is_topmost) = get_window_state(hwnd);
         let ok = is_visible
             && (if ignore_minimal { !is_iconic } else { true })
             && !is_tool
-            && !is_topmost
+            && (!is_topmost
+                || !is_overlay_window(hwnd) && (is_fullscreen_window(hwnd) || has_caption(hwnd)))
             && !is_cloaked_window(hwnd, only_current_desktop)
             && !is_small_window(hwnd);
         if ok {
             let title = get_window_title(hwnd);
             if !title.is_empty() && title != "Windows Input Experience" {
-                valid_hwnds.push((hwnd, title));
+                if is_topmost && !is_fullscreen_window(hwnd) {
+                    always_on_top_hwnds.push((hwnd, title));
+                } else {
+                    valid_hwnds.push((hwnd, title));
+                }
             }
         }
         owner_hwnds.push(get_owner_window(hwnd))
+    }
+    // Always on top windows are enumerated first no matter when they were used,
+    // so list them last to not get in the way of the recent windows.
+    valid_hwnds.append(&mut always_on_top_hwnds);
+    // A window waiting for its dialog cannot be used, so only list the dialog.
+    let dialog_hwnds: Vec<HWND> = valid_hwnds.iter().map(|(hwnd, _)| *hwnd).collect();
+    valid_hwnds.retain(|(hwnd, _)| {
+        !get_blocking_dialog(*hwnd).is_some_and(|dialog| dialog_hwnds.contains(&dialog))
+    });
+    // The window in use always comes first, even if a topmost window is above it.
+    let foreground_hwnd = get_foreground_window();
+    if let Some(i) = valid_hwnds
+        .iter()
+        .position(|(hwnd, _)| *hwnd == foreground_hwnd)
+    {
+        valid_hwnds[..=i].rotate_right(1);
     }
     for (hwnd, title) in valid_hwnds.into_iter() {
         let mut pid = get_window_pid(hwnd);

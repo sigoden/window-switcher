@@ -11,6 +11,9 @@ use crate::utils::{get_exe_folder, RegKey};
 pub const SWITCH_WINDOWS_HOTKEY_ID: u32 = 1;
 pub const SWITCH_APPS_HOTKEY_ID: u32 = 2;
 
+const ICON_SIZE_MIN: i32 = 16;
+const ICON_SIZE_MAX: i32 = 256;
+
 const DEFAULT_CONFIG: &str = include_str!("../window-switcher.ini");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,11 +24,13 @@ pub struct Config {
     pub switch_windows_hotkey: Vec<Hotkey>,
     pub switch_windows_blacklist: HashSet<String>,
     pub switch_windows_ignore_minimal: bool,
+    pub switch_windows_show_list: bool,
     pub switch_windows_merge_browser_profiles: bool,
     switch_windows_only_current_desktop: Option<bool>,
     pub switch_apps_enable: bool,
     pub switch_apps_hotkey: Vec<Hotkey>,
     pub switch_apps_ignore_minimal: bool,
+    pub switch_apps_icon_size: i32,
     pub switch_apps_override_icons: IndexMap<String, String>,
     switch_apps_only_current_desktop: Option<bool>,
 }
@@ -44,6 +49,7 @@ impl Default for Config {
             .unwrap()],
             switch_windows_blacklist: Default::default(),
             switch_windows_ignore_minimal: false,
+            switch_windows_show_list: false,
             switch_windows_merge_browser_profiles: false,
             switch_windows_only_current_desktop: None,
             switch_apps_enable: false,
@@ -54,6 +60,7 @@ impl Default for Config {
             )
             .unwrap()],
             switch_apps_ignore_minimal: false,
+            switch_apps_icon_size: 64,
             switch_apps_override_icons: Default::default(),
             switch_apps_only_current_desktop: None,
         }
@@ -103,6 +110,9 @@ impl Config {
             if let Some(v) = section.get("ignore_minimal").and_then(Config::to_bool) {
                 conf.switch_windows_ignore_minimal = v;
             }
+            if let Some(v) = section.get("show_list").and_then(Config::to_bool) {
+                conf.switch_windows_show_list = v;
+            }
             if let Some(v) = section
                 .get("merge_browser_profiles")
                 .and_then(Config::to_bool)
@@ -128,6 +138,12 @@ impl Config {
             }
             if let Some(v) = section.get("ignore_minimal").and_then(Config::to_bool) {
                 conf.switch_apps_ignore_minimal = v;
+            }
+            if let Some(v) = section
+                .get("icon_size")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+            {
+                conf.switch_apps_icon_size = v.clamp(ICON_SIZE_MIN, ICON_SIZE_MAX);
             }
             if let Some(v) = section.get("override_icons").map(normalize_path_value) {
                 conf.switch_apps_override_icons = v
@@ -426,5 +442,37 @@ mod tests {
             .set("blacklist", "");
         let config = Config::load(&ini).unwrap();
         assert!(config.switch_windows_blacklist.is_empty());
+    }
+
+    #[test]
+    fn test_parse_show_list() {
+        let load = |value: &str| {
+            let mut ini = Ini::new();
+            ini.with_section(Some("switch-windows"))
+                .set("show_list", value);
+            Config::load(&ini).unwrap().switch_windows_show_list
+        };
+        assert!(!Config::default().switch_windows_show_list);
+        assert!(load("yes"));
+        assert!(!load("no"));
+        assert!(!load("maybe"));
+    }
+
+    #[test]
+    fn test_parse_icon_size() {
+        let load = |value: &str| {
+            let mut ini = Ini::new();
+            ini.with_section(Some("switch-apps"))
+                .set("icon_size", value);
+            Config::load(&ini).unwrap().switch_apps_icon_size
+        };
+        assert_eq!(Config::default().switch_apps_icon_size, 64);
+        assert_eq!(load("96"), 96);
+        assert_eq!(load(" 128 "), 128);
+        assert_eq!(load("1"), ICON_SIZE_MIN);
+        assert_eq!(load("-5"), ICON_SIZE_MIN);
+        assert_eq!(load("9999"), ICON_SIZE_MAX);
+        assert_eq!(load(""), 64);
+        assert_eq!(load("big"), 64);
     }
 }

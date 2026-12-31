@@ -219,12 +219,8 @@ impl GdiAAPainter {
         self.show = false;
     }
 
-    pub fn find_clicked_app_index(&self, state: &SwitchAppsState) -> Option<usize> {
-        let cursor_pos = unsafe {
-            let mut pos = POINT::default();
-            let _ = GetCursorPos(&mut pos);
-            pos
-        };
+    pub fn find_hovered_app_index(&self, state: &SwitchAppsState) -> Option<usize> {
+        let cursor_pos = get_cursor_pos();
 
         let dpi_scale = get_dpi_scale(self.hwnd);
         let icon_size_max = (ICON_SIZE_BASE as f64 * dpi_scale) as i32;
@@ -261,6 +257,12 @@ impl Drop for GdiAAPainter {
             GdiplusShutdown(self.token);
         }
     }
+}
+
+pub fn get_cursor_pos() -> POINT {
+    let mut pos = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pos) };
+    pos
 }
 
 const fn theme_color(light_theme: bool) -> (u32, u32) {

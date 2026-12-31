@@ -8,7 +8,10 @@ use windows::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, MAX_PATH, POINT, RECT},
     Graphics::{
         Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_SHELL},
-        Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        },
     },
     Storage::{
         EnhancedStorage::PKEY_AppUserModel_ID,
@@ -26,9 +29,10 @@ use windows::Win32::{
         Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
         WindowsAndMessaging::{
             EnumWindows, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-            GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
             SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GWL_USERDATA, GW_OWNER,
-            SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_ICONIC, WS_VISIBLE,
+            SW_RESTORE, WINDOWPLACEMENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_ICONIC, WS_VISIBLE,
         },
     },
 };
@@ -80,19 +84,42 @@ pub fn is_small_window(hwnd: HWND) -> bool {
     width < 120 || height < 90
 }
 
+/// Whether the window covers its whole monitor and can be activated, e.g. a fullscreen game.
+fn is_fullscreen_window(hwnd: HWND) -> bool {
+    let exstyle = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    // Overlays also cover the monitor, but they never take the focus.
+    if exstyle & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+        return false;
+    }
+    let rect = get_monitor_info_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    let (width, height) = if is_iconic_window(hwnd) {
+        get_window_size(hwnd)
+    } else {
+        let mut window_rect = RECT::default();
+        let _ = unsafe { GetWindowRect(hwnd, &mut window_rect) };
+        (
+            window_rect.right - window_rect.left,
+            window_rect.bottom - window_rect.top,
+        )
+    };
+    width >= rect.right - rect.left && height >= rect.bottom - rect.top
+}
+
 pub fn get_moinitor_rect() -> RECT {
     unsafe {
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..MONITORINFO::default()
-        };
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
-
-        let hmonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(hmonitor, &mut mi);
-        mi.rcMonitor
+        get_monitor_info_rect(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
     }
+}
+
+fn get_monitor_info_rect(hmonitor: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    let _ = unsafe { GetMonitorInfoW(hmonitor, &mut mi) };
+    mi.rcMonitor
 }
 
 pub fn get_window_size(hwnd: HWND) -> (i32, i32) {
@@ -451,7 +478,7 @@ pub fn list_windows(
         let ok = is_visible
             && (if ignore_minimal { !is_iconic } else { true })
             && !is_tool
-            && !is_topmost
+            && (!is_topmost || is_fullscreen_window(hwnd))
             && !is_cloaked_window(hwnd, only_current_desktop)
             && !is_small_window(hwnd);
         if ok {
@@ -461,6 +488,14 @@ pub fn list_windows(
             }
         }
         owner_hwnds.push(get_owner_window(hwnd))
+    }
+    // Topmost windows are enumerated first even when another window is in use.
+    let foreground_hwnd = get_foreground_window();
+    if let Some(i) = valid_hwnds
+        .iter()
+        .position(|(hwnd, _)| *hwnd == foreground_hwnd)
+    {
+        valid_hwnds[..=i].rotate_right(1);
     }
     for (hwnd, title) in valid_hwnds.into_iter() {
         let mut pid = get_window_pid(hwnd);

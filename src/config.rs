@@ -26,6 +26,7 @@ pub struct Config {
     pub switch_apps_enable: bool,
     pub switch_apps_hotkey: Vec<Hotkey>,
     pub switch_apps_ignore_minimal: bool,
+    pub switch_apps_show_window_count: bool,
     pub switch_apps_override_icons: IndexMap<String, String>,
     switch_apps_only_current_desktop: Option<bool>,
 }
@@ -54,6 +55,7 @@ impl Default for Config {
             )
             .unwrap()],
             switch_apps_ignore_minimal: false,
+            switch_apps_show_window_count: false,
             switch_apps_override_icons: Default::default(),
             switch_apps_only_current_desktop: None,
         }
@@ -128,6 +130,9 @@ impl Config {
             }
             if let Some(v) = section.get("ignore_minimal").and_then(Config::to_bool) {
                 conf.switch_apps_ignore_minimal = v;
+            }
+            if let Some(v) = section.get("show_window_count").and_then(Config::to_bool) {
+                conf.switch_apps_show_window_count = v;
             }
             if let Some(v) = section.get("override_icons").map(normalize_path_value) {
                 conf.switch_apps_override_icons = v

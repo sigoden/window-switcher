@@ -281,7 +281,7 @@ impl GdiAAPainter {
         self.show = false;
     }
 
-    pub fn find_clicked_window_index(&self, state: &WindowListState) -> Option<usize> {
+    pub fn find_hovered_window_index(&self, state: &WindowListState) -> Option<usize> {
         self.window_list_layout(state).find_item(get_cursor_pos())
     }
 
@@ -291,11 +291,11 @@ impl GdiAAPainter {
             get_dpi_scale(self.hwnd),
             self.icon_size,
             state.windows.len(),
-            state.index,
+            state.scroll_index,
         )
     }
 
-    pub fn find_clicked_app_index(&self, state: &SwitchAppsState) -> Option<usize> {
+    pub fn find_hovered_app_index(&self, state: &SwitchAppsState) -> Option<usize> {
         let cursor_pos = get_cursor_pos();
 
         let dpi_scale = get_dpi_scale(self.hwnd);
@@ -644,7 +644,7 @@ unsafe fn draw_scaled_icon(hdc: HDC, icon: HICON, x: i32, y: i32, size: i32, bg_
     let _ = DeleteDC(hdc_scaled);
 }
 
-fn get_cursor_pos() -> POINT {
+pub fn get_cursor_pos() -> POINT {
     let mut pos = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pos) };
     pos
@@ -720,7 +720,7 @@ impl WindowListLayout {
         dpi_scale: f64,
         icon_size: i32,
         num_windows: usize,
-        index: usize,
+        scroll_index: usize,
     ) -> Self {
         let scale = |value: i32| (value as f64 * dpi_scale) as i32;
         let monitor_width = monitor_rect.right - monitor_rect.left;
@@ -743,7 +743,7 @@ impl WindowListLayout {
         let max_items = (max_width / item_width).max(1) as usize;
         let num_items = num_windows.min(max_items);
         // Keep the selected window in the middle when the list has to scroll.
-        let first_item = index
+        let first_item = scroll_index
             .saturating_sub(num_items / 2)
             .min(num_windows - num_items);
 

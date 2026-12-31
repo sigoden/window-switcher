@@ -1,7 +1,7 @@
 use crate::config::{edit_config_file, Config};
 use crate::foreground::ForegroundWatcher;
 use crate::keyboard::KeyboardListener;
-use crate::painter::GdiAAPainter;
+use crate::painter::{get_cursor_pos, GdiAAPainter};
 use crate::startup::Startup;
 use crate::trayicon::TrayIcon;
 use crate::utils::{
@@ -14,15 +14,15 @@ use indexmap::IndexSet;
 use std::collections::HashMap;
 use windows::core::{w, PCWSTR};
 use windows::Win32::{
-    Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
         CW_USEDEFAULT, GWL_STYLE, HICON, HTCLIENT, IDC_ARROW, MSG, WINDOW_STYLE, WM_COMMAND,
-        WM_ERASEBKGND, WM_LBUTTONUP, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION,
-        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WNDCLASSW,
+        WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
 
@@ -58,6 +58,7 @@ pub struct App {
     switch_windows_state: SwitchWindowsState,
     window_list_state: Option<WindowListState>,
     switch_apps_state: Option<SwitchAppsState>,
+    cursor_pos: POINT,
     cached_icons: HashMap<String, HICON>,
     painter: GdiAAPainter,
 }
@@ -92,6 +93,7 @@ impl App {
             },
             window_list_state: None,
             switch_apps_state: None,
+            cursor_pos: Default::default(),
             cached_icons: Default::default(),
             painter,
         };
@@ -227,6 +229,7 @@ impl App {
                 debug!("message WM_USER_SWITCH_APPS");
                 let app = get_app(hwnd)?;
                 let reverse = lparam.0 == 1;
+                app.cursor_pos = get_cursor_pos();
                 app.cancel_window_list();
                 app.switch_apps(reverse)?;
                 if let Some(state) = &app.switch_apps_state {
@@ -247,6 +250,7 @@ impl App {
                 debug!("message WM_USER_SWITCH_WINDOWS");
                 let app = get_app(hwnd)?;
                 let reverse = lparam.0 == 1;
+                app.cursor_pos = get_cursor_pos();
                 if app.config.switch_windows_show_list {
                     app.switch_window_list(reverse)?;
                     return Ok(LRESULT(0));
@@ -272,6 +276,10 @@ impl App {
             }
             WM_NCHITTEST => {
                 return Ok(LRESULT(HTCLIENT as _));
+            }
+            WM_MOUSEMOVE => {
+                let app = get_app(hwnd)?;
+                app.hover();
             }
             WM_LBUTTONUP => {
                 let app = get_app(hwnd)?;
@@ -409,6 +417,7 @@ impl App {
         );
         if let Some(state) = self.window_list_state.as_mut() {
             state.index = next_index(state.index, state.windows.len(), reverse);
+            state.scroll_index = state.index;
             self.painter.paint_window_list(state);
             return Ok(());
         }
@@ -440,6 +449,7 @@ impl App {
             icon,
             windows,
             index,
+            scroll_index: index,
         };
         self.switch_apps_state = None;
         self.painter.paint_window_list(&state);
@@ -495,14 +505,41 @@ impl App {
             })
     }
 
+    fn hover(&mut self) {
+        let cursor_pos = get_cursor_pos();
+        // The message is also sent when the panel shows up under a resting cursor.
+        if cursor_pos == self.cursor_pos {
+            return;
+        }
+        self.cursor_pos = cursor_pos;
+        if let Some(state) = self.switch_apps_state.as_mut() {
+            match self.painter.find_hovered_app_index(state) {
+                Some(i) if i != state.index => {
+                    state.index = i;
+                    self.painter.paint(state);
+                }
+                _ => {}
+            }
+        } else if let Some(state) = self.window_list_state.as_mut() {
+            match self.painter.find_hovered_window_index(state) {
+                // Keep the scroll position, or the list would move away from the cursor.
+                Some(i) if i != state.index => {
+                    state.index = i;
+                    self.painter.paint_window_list(state);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn click(&mut self) {
         if let Some(state) = self.switch_apps_state.as_mut() {
-            if let Some(i) = self.painter.find_clicked_app_index(state) {
+            if let Some(i) = self.painter.find_hovered_app_index(state) {
                 state.index = i;
                 self.do_switch_app();
             }
         } else if let Some(state) = self.window_list_state.as_mut() {
-            if let Some(i) = self.painter.find_clicked_window_index(state) {
+            if let Some(i) = self.painter.find_hovered_window_index(state) {
                 state.index = i;
                 self.do_switch_window();
             }
@@ -587,6 +624,8 @@ pub struct WindowListState {
     pub icon: HICON,
     pub windows: Vec<(HWND, String)>,
     pub index: usize,
+    /// Index of the window the list is scrolled to.
+    pub scroll_index: usize,
 }
 
 #[cfg(test)]

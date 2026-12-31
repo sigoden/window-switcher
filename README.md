@@ -71,6 +71,9 @@ hotkey = alt+tab
 # Ignore minimal windows
 ignore_minimal = no
 
+# Maximum size of the app icons, 16-256
+icon_size = 64
+
 # Only switch apps within the current virtual desktops: yes/no/auto
 only_current_desktop = auto
 ```

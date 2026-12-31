@@ -36,22 +36,23 @@ pub const FG_DARK_COLOR: u32 = 0x3b3b3b;
 pub const BG_LIGHT_COLOR: u32 = 0xe0e0e0;
 pub const FG_LIGHT_COLOR: u32 = 0xf2f2f2;
 pub const ALPHA_MASK: u32 = 0xff000000;
-pub const ICON_SIZE_BASE: i32 = 64;
 pub const WINDOW_BORDER_SIZE_BASE: i32 = 10;
 pub const ICON_BORDER_SIZE_BASE: i32 = 4;
 pub const SCALE_FACTOR: i32 = 6;
+pub const SCALED_ICON_SIZE_MAX: i32 = 384;
 
 // GDI Antialiasing Painter
 pub struct GdiAAPainter {
     token: usize,
     hwnd: HWND,
     hdc_screen: HDC,
+    icon_size: i32,
     rounded_corner: bool,
     show: bool,
 }
 
 impl GdiAAPainter {
-    pub fn new(hwnd: HWND) -> Result<Self> {
+    pub fn new(hwnd: HWND, icon_size: i32) -> Result<Self> {
         let startup_input = GdiplusStartupInput {
             GdiplusVersion: 1,
             ..Default::default()
@@ -67,6 +68,7 @@ impl GdiAAPainter {
             token,
             hwnd,
             hdc_screen,
+            icon_size,
             rounded_corner,
             show: false,
         })
@@ -74,7 +76,7 @@ impl GdiAAPainter {
 
     pub fn paint(&mut self, state: &SwitchAppsState) {
         let dpi_scale = get_dpi_scale(self.hwnd);
-        let icon_size_max = (ICON_SIZE_BASE as f64 * dpi_scale) as i32;
+        let icon_size_max = (self.icon_size as f64 * dpi_scale) as i32;
         let border_size = (WINDOW_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
         let icon_border = (ICON_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
 
@@ -227,7 +229,7 @@ impl GdiAAPainter {
         };
 
         let dpi_scale = get_dpi_scale(self.hwnd);
-        let icon_size_max = (ICON_SIZE_BASE as f64 * dpi_scale) as i32;
+        let icon_size_max = (self.icon_size as f64 * dpi_scale) as i32;
         let border_size = (WINDOW_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
         let icon_border = (ICON_BORDER_SIZE_BASE as f64 * dpi_scale) as i32;
 
@@ -337,11 +339,12 @@ fn draw_icons(
     fg_color: u32,
     bg_color: u32,
 ) -> HBITMAP {
-    let scaled_width = width * SCALE_FACTOR;
-    let scaled_height = height * SCALE_FACTOR;
-    let scaled_corner_radius = corner_radius * SCALE_FACTOR;
-    let scaled_border_size = icon_border * SCALE_FACTOR;
-    let scaled_icon_inner_size = icon_size * SCALE_FACTOR;
+    let scale_factor = get_scale_factor(icon_size);
+    let scaled_width = width * scale_factor;
+    let scaled_height = height * scale_factor;
+    let scaled_corner_radius = corner_radius * scale_factor;
+    let scaled_border_size = icon_border * scale_factor;
+    let scaled_icon_inner_size = icon_size * scale_factor;
     let scaled_icon_outer_size = scaled_icon_inner_size + scaled_border_size * 2;
 
     unsafe {
@@ -421,6 +424,11 @@ fn draw_icons(
 
         bitmap_tmp
     }
+}
+
+/// Large icons need less supersampling, which keeps the painting time steady.
+fn get_scale_factor(icon_size: i32) -> i32 {
+    (SCALED_ICON_SIZE_MAX / icon_size.max(1)).clamp(2, SCALE_FACTOR)
 }
 
 fn get_dpi_scale(hwnd: HWND) -> f64 {
